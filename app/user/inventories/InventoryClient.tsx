@@ -64,6 +64,24 @@ function onlyDigits(v: string) {
   return v.replace(/[^\d]/g, "");
 }
 
+// Gratta e Vinci: alcuni lettori restituiscono 14 cifre (numero stampato)
+// o 16 cifre (con due cifre aggiuntive). Non alteriamo il barcode originale.
+// La corrispondenza e' ammessa solo se esiste UN SOLO articolo con barcode
+// anagrafico di quattro cifre uguale al prefisso letto.
+function findGrattaEVinciByBarcode(raw: string, items: Item[]): Item | undefined {
+  const value = String(raw ?? "").trim();
+  const digits = onlyDigits(value);
+  if (!/^\d{14}(?:\d{2})?$/.test(digits)) return undefined;
+  if (!/^[\d\s-]+$/.test(value)) return undefined;
+
+  const articleBarcode = digits.slice(0, 4);
+  const matches = items.filter(
+    (it) => /^\d{4}$/.test(String(it.barcode ?? "").trim()) &&
+      String(it.barcode).trim() === articleBarcode
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 function normText(v: any) {
   return String(v ?? "")
     .replace(/[\u0000-\u001F\u007F]/g, "") // control chars
@@ -1422,6 +1440,12 @@ useEffect(() => {
           const bcDigits = onlyDigits(normText(it.barcode));
           return digits && bcDigits.includes(digits);
         });
+      }
+
+      // Solo dopo la ricerca completa, riconosco i barcode G&V da 14/16 cifre.
+      // Il barcode in anagrafica resta il codice articolo di quattro cifre.
+      if (!found) {
+        found = findGrattaEVinciByBarcode(raw, items);
       }
     } else {
       // 1) match esatto su CODE

@@ -61,6 +61,28 @@ function onlyDigits(v: string) {
   return v.replace(/[^\d]/g, "");
 }
 
+// Gratta e Vinci: 4 cifre articolo + 7 serie + 3 progressivo.
+// Alcuni lettori restituiscono altre 2 cifre finali (es. 3101750656903726).
+// Questo riconoscimento viene usato SOLO dopo aver cercato il barcode completo,
+// e SOLO quando le prime quattro cifre identificano un articolo univoco.
+function grattaEVinciArticleCode(value: string): string | null {
+  const raw = String(value ?? "").trim();
+  const withSeparators = raw.match(/^(\d{4})\s*-\s*\d{7}\s*-\s*\d{3}$/);
+  if (withSeparators) return withSeparators[1];
+  // 14 cifre stampate, oppure 16 cifre restituite da alcuni scanner.
+  const compact = raw.match(/^(\d{4})\d{10}(?:\d{2})?$/);
+  return compact ? compact[1] : null;
+}
+
+// La scorciatoia e' utilizzabile solo se esiste un unico articolo con quel
+// barcode di quattro cifre; cosi' non scegliamo un articolo a caso.
+function findGrattaEVinciItem(value: string, rows: Item[]): Item | undefined {
+  const code = grattaEVinciArticleCode(value);
+  if (!code) return undefined;
+  const matches = rows.filter((it) => String(it.barcode ?? "").trim() === code);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 function normText(v: any) {
   return String(v ?? "")
     .replace(/[\u0000-\u001F\u007F]/g, "") // control chars
@@ -875,6 +897,12 @@ if (isRapidUrl && rapidId) {
 
     const digits = onlyDigits(qRaw);
     const isLikelyBarcode = digits.length >= 8;
+    const gvMatch = isLikelyBarcode ? findGrattaEVinciItem(qRaw, items) : undefined;
+    const hasFullBarcodeMatch = isLikelyBarcode && items.some((it) => {
+      const barcode = onlyDigits(String(it.barcode ?? ""));
+      const code = onlyDigits(String(it.code ?? ""));
+      return (barcode && barcode === digits) || (code && code === digits);
+    });
 
     const scored = items
       .map((it) => {
@@ -883,6 +911,8 @@ if (isRapidUrl && rapidId) {
         const bc = String(it.barcode || "").toLowerCase();
 
         let score = 0;
+
+        if (!hasFullBarcodeMatch && gvMatch?.id === it.id) score += 1100;
 
         if (isLikelyBarcode) {
           const bcDigits = onlyDigits(bc);
@@ -931,6 +961,9 @@ if (isRapidUrl && rapidId) {
         return (bcDigits && bcDigits === digits) || (codeDigits && codeDigits === digits);
       });
       if (exact.length > 0) return exact;
+
+      const gvMatch = findGrattaEVinciItem(raw, items);
+      if (gvMatch) return [gvMatch];
 
       return items.filter((it) => {
         const code = String(it.code || "").toLowerCase();
@@ -1376,6 +1409,10 @@ return computed > 0 || total > 0;
       const codeDigits = onlyDigits(normText(it.code));
       return (bcDigits && bcDigits === digits) || (codeDigits && codeDigits === digits);
     });
+
+    // Dopo la ricerca del barcode completo, prova il formato Gratta e Vinci.
+    // Esempi: 3124-0212283-003 e 3101750656903726 => articolo a 4 cifre.
+    if (!found) found = findGrattaEVinciItem(raw, items);
 
     if (!found) {
       found = items.find((it) => {
