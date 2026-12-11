@@ -293,6 +293,114 @@ async function saveRecountHistory(args: {
   return checkId;
 }
 
+// Solo i primi conteggi manuali di Tabacchi e Gratta e Vinci.
+// Le altre categorie continuano a usare i Progressivi TeamSystem come
+// riferimento gestionale: non vengono classificate qui per nome generico.
+function isManualInitialInventory(label: string): boolean {
+  const normalized = label.trim().toLocaleLowerCase("it-IT").replace(/\s+/g, " ");
+  return normalized === "tabacchi" ||
+    normalized === "gratta e vinci" ||
+    normalized === "gratta & vinci" ||
+    normalized === "gratta e vinci (g&v)";
+}
+
+type InitialHistoryRow = {
+  item_id: string;
+  item_code: string;
+  um: string | null;
+  qty_inventory: number;
+  new_qty: number;
+  new_qty_gr: number;
+  new_qty_ml: number;
+};
+
+// Snapshot append-only del PRIMO salvataggio fisico, non del gestionale.
+// La riconta successiva resta registrata dalla funzione saveRecountHistory.
+async function saveInitialInventoryHistory(args: {
+  pvId: string;
+  headerId: string;
+  categoryId: string | null;
+  subcategoryId: string | null;
+  inventoryDate: string;
+  username: string;
+  rows: InitialHistoryRow[];
+}): Promise<string | null> {
+  if (args.rows.length === 0) return null;
+
+  // Protezione contro doppi inserimenti: un solo evento initial per header.
+  const { data: previous, error: previousError } = await supabaseAdmin
+    .from("stock_history_checks")
+    .select("id")
+    .eq("inventory_header_id", args.headerId)
+    .eq("check_type", "initial")
+    .limit(1);
+  if (previousError) throw new Error(`Lettura storico iniziale: ${previousError.message}`);
+  if (previous && previous.length > 0) return String(previous[0].id);
+
+  const { data: check, error: checkError } = await supabaseAdmin
+    .from("stock_history_checks")
+    .insert({
+      pv_id: args.pvId,
+      inventory_header_id: args.headerId,
+      category_id: args.categoryId,
+      subcategory_id: args.subcategoryId,
+      inventory_date: args.inventoryDate,
+      checked_by_username: args.username,
+      check_type: "initial",
+      // I soli articoli salvati sono conosciuti: non inventiamo gli zero.
+      scope_type: "partial",
+      upload_id: null,
+    })
+    .select("id")
+    .single();
+  if (checkError || !check?.id) {
+    throw new Error(`Creazione storico iniziale: ${checkError?.message ?? "ID mancante"}`);
+  }
+  const checkId = String(check.id);
+  try {
+    const historyRows = args.rows.map((r, i) => ({
+      check_id: checkId,
+      row_number: i + 1,
+      item_id: r.item_id,
+      item_code: r.item_code,
+      um: r.um,
+      was_counted: true,
+      qty_inventory: r.qty_inventory,
+      qty_gestionale: null,
+      difference_qty: null,
+      difference_value_eur: null,
+      old_qty: null,
+      old_qty_gr: null,
+      old_qty_ml: null,
+      new_qty: r.new_qty,
+      new_qty_gr: r.new_qty_gr,
+      new_qty_ml: r.new_qty_ml,
+    }));
+    for (let i = 0; i < historyRows.length; i += 250) {
+      const { error } = await supabaseAdmin
+        .from("stock_history_check_rows")
+        .insert(historyRows.slice(i, i + 250));
+      if (error) throw new Error(`Righe storico iniziale: ${error.message}`);
+    }
+  } catch (error) {
+    const { error: cleanupRowsError } = await supabaseAdmin
+      .from("stock_history_check_rows")
+      .delete()
+      .eq("check_id", checkId);
+    if (!cleanupRowsError) {
+      const { error: cleanupHeaderError } = await supabaseAdmin
+        .from("stock_history_checks")
+        .delete()
+        .eq("id", checkId);
+      if (cleanupHeaderError) console.error("[inventories/save] cleanup storico iniziale", cleanupHeaderError);
+    } else {
+      console.error("[inventories/save] cleanup righe storico iniziale", cleanupRowsError);
+    }
+    throw error;
+  }
+  return checkId;
+}
+
 export async function POST(req: Request) {
   const session = parseSessionValue(cookies().get(COOKIE_NAME)?.value ?? null);
 
@@ -587,6 +695,8 @@ export async function POST(req: Request) {
     }
   }
 
+  let newInventoryHeaderId: string | null = null;
+
   if (!existingId) {
     const headerPayload = {
       pv_id,
@@ -600,9 +710,11 @@ export async function POST(req: Request) {
       rapid_session_id,
     };
 
-    const { error: insErr } = await supabaseAdmin
+    const { data: insertedHeader, error: insErr } = await supabaseAdmin
       .from("inventories_headers")
-      .insert(headerPayload as any);
+      .insert(headerPayload as any)
+      .select("id")
+      .single();
 
     if (insErr) {
       console.error("[inventories/save] header insert error:", insErr);
@@ -622,6 +734,7 @@ export async function POST(req: Request) {
 
       return NextResponse.json({ ok: false, error: insErr.message }, { status: 500 });
     }
+    newInventoryHeaderId = String(insertedHeader?.id ?? "") || null;
   } else if (orphanHeaderExists) {
     const { error: updOrphanErr } = await supabaseAdmin
       .from("inventories_headers")
@@ -1213,6 +1326,48 @@ export async function POST(req: Request) {
   let deposit_sync: any = null;
   let warning: string | null = null;
   let recountHistoryId: string | null = null;
+  let initialHistoryId: string | null = null;
+
+  // Solo un header appena creato puo' dare origine allo snapshot initial.
+  // Non classifichiamo come "iniziale" una modifica a un inventario storico.
+  if (newInventoryHeaderId && !recountMode && isManualInitialInventory(label_norm)) {
+    const initialRows: InitialHistoryRow[] = payload.map((r: any) => {
+      const itemId = String(r.item_id);
+      const meta = metaByItemId.get(itemId);
+      const normalized: NormalizedInventoryRow = {
+        item_id: itemId,
+        qty: Number(r.qty ?? 0),
+        qty_gr: Number(r.qty_gr ?? 0),
+        qty_ml: Number(r.qty_ml ?? 0),
+        um: meta?.um ?? null,
+        peso_kg: meta?.peso_kg ?? null,
+        volume_ml_per_unit: meta?.volume_ml_per_unit ?? null,
+      };
+      return {
+        item_id: itemId,
+        item_code: codeByItemId.get(itemId) || itemId,
+        um: normalized.um,
+        qty_inventory: computeEffectiveInventoryValue(normalized),
+        new_qty: normalized.qty,
+        new_qty_gr: normalized.qty_gr,
+        new_qty_ml: normalized.qty_ml,
+      };
+    });
+    try {
+      initialHistoryId = await saveInitialInventoryHistory({
+        pvId: pv_id,
+        headerId: newInventoryHeaderId,
+        categoryId: category_id,
+        subcategoryId: subcategory_id,
+        inventoryDate: dateOrNull,
+        username: session.username,
+        rows: initialRows,
+      });
+    } catch (e: any) {
+      console.error("[inventories/save] storico inventario iniziale fallito", e);
+      warning = `Inventario salvato, ma storico iniziale non registrato: ${e?.message || "errore"}`;
+    }
+  }
 
   // Solo dopo il salvataggio operativo: non registrare ricontate mai applicate.
   // Un eventuale errore nello storico viene riportato come WARNING, non come
@@ -1264,6 +1419,7 @@ export async function POST(req: Request) {
     recount_mode: recountMode,
     recount_events_saved: recountMode ? recountEventsUpsertPayload.length : 0,
     recount_history_id: recountHistoryId,
+    initial_history_id: initialHistoryId,
     invalidated_progressivi_snapshots: invalidatedProgressiviSnapshots,
     label: label_norm,
     ...(orphanHeaderExists ? { recovered_orphan_header: true } : {}),
