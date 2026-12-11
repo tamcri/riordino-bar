@@ -150,31 +150,12 @@ async function requirePvIdForPuntoVendita(username: string): Promise<string> {
   throw new Error("Utente punto vendita senza PV assegnato (pv_id mancante).");
 }
 
-function normalizeCategoryForServer(raw: any): { isRapid: boolean; category_id: string | null } {
-  const s = String(raw ?? "").trim();
-  const isRapid = s === "" || s.toLowerCase() === "null";
-  if (isRapid) return { isRapid: true, category_id: null };
-  return { isRapid: false, category_id: s };
-}
-
-function normalizeSubcategoryForServer(raw: any, isRapid: boolean): string | null {
-  if (isRapid) return null;
-
-  const s = String(raw ?? "").trim();
-  if (!s) return null;
-  if (s.toLowerCase() === "null") return null;
-
-  return s;
-}
-
-function normalizeRapidSessionIdForServer(raw: any, isRapid: boolean): string | null {
-  if (!isRapid) return null;
-
-  const s = String(raw ?? "").trim();
-  if (!s) return null;
-  if (s.toLowerCase() === "null") return null;
-
-  return isUuid(s) ? s : null;
+// Il Rapido si riconosce dalla sessione, NON dalla categoria.
+// Categoria e sottocategoria possono essere valorizzate anche in Rapido.
+// Gli inventari Standard storici continuano ad avere rapid_session_id NULL.
+function normalizeOptionalUuidParam(raw: unknown): string | null {
+  const value = String(raw ?? "").trim();
+  return !value || value.toLowerCase() === "null" ? null : value;
 }
 
 async function invalidateProgressiviSnapshots(headerId: string) {
@@ -247,13 +228,26 @@ export async function POST(req: Request) {
 
   const recountMode = body.recount_mode === true;
 
-  const { isRapid, category_id } = normalizeCategoryForServer(body.category_id);
-  const subcategory_id = normalizeSubcategoryForServer(body.subcategory_id, isRapid);
+  const category_id = normalizeOptionalUuidParam(body.category_id);
+  const subcategory_id = normalizeOptionalUuidParam(body.subcategory_id);
+  const rapid_session_id = normalizeOptionalUuidParam(body.rapid_session_id);
+  const isRapid = rapid_session_id !== null;
 
-  const rapid_session_id = normalizeRapidSessionIdForServer(body.rapid_session_id, isRapid);
-  if (isRapid && !rapid_session_id) {
+  if (rapid_session_id !== null && !isUuid(rapid_session_id)) {
     return NextResponse.json(
-      { ok: false, error: "Rapido: rapid_session_id mancante o non valido (UUID)." },
+      { ok: false, error: "rapid_session_id non valido (UUID)." },
+      { status: 400 }
+    );
+  }
+  if (!isRapid && category_id === null) {
+    return NextResponse.json(
+      { ok: false, error: "Inventario Rapido: rapid_session_id mancante. Non posso salvare senza identificativo." },
+      { status: 400 }
+    );
+  }
+  if (subcategory_id !== null && category_id === null) {
+    return NextResponse.json(
+      { ok: false, error: "La sottocategoria richiede una categoria." },
       { status: 400 }
     );
   }
@@ -305,7 +299,7 @@ export async function POST(req: Request) {
   if (subcategory_id) {
     const { data: subRow, error: subErr } = await supabaseAdmin
       .from("subcategories")
-      .select("id")
+      .select("id, category_id")
       .eq("id", subcategory_id)
       .maybeSingle();
 
@@ -315,6 +309,12 @@ export async function POST(req: Request) {
     if (!subRow?.id) {
       return NextResponse.json(
         { ok: false, error: "subcategory_id non esiste (FK)" },
+        { status: 400 }
+      );
+    }
+    if (subRow.category_id !== category_id) {
+      return NextResponse.json(
+        { ok: false, error: "La sottocategoria non appartiene alla categoria selezionata." },
         { status: 400 }
       );
     }
@@ -373,18 +373,20 @@ export async function POST(req: Request) {
 
   let existsQ = supabaseAdmin
     .from("inventories_headers")
-    .select("id, created_by_username")
+    .select("id, created_by_username, category_id, subcategory_id")
     .eq("pv_id", pv_id)
     .eq("inventory_date", dateOrNull);
 
-  if (category_id) existsQ = existsQ.eq("category_id", category_id);
-  else existsQ = existsQ.is("category_id", null);
-
-  if (subcategory_id) existsQ = existsQ.eq("subcategory_id", subcategory_id);
-  else existsQ = existsQ.is("subcategory_id", null);
-
-  if (isRapid) existsQ = existsQ.eq("rapid_session_id", rapid_session_id);
-  else existsQ = existsQ.is("rapid_session_id", null);
+  if (isRapid) {
+    // La sessione identifica UN SOLO inventario, qualunque sia la categoria.
+    existsQ = existsQ.eq("rapid_session_id", rapid_session_id!);
+  } else {
+    if (category_id) existsQ = existsQ.eq("category_id", category_id);
+    else existsQ = existsQ.is("category_id", null);
+    if (subcategory_id) existsQ = existsQ.eq("subcategory_id", subcategory_id);
+    else existsQ = existsQ.is("subcategory_id", null);
+    existsQ = existsQ.is("rapid_session_id", null);
+  }
 
   const { data: existing, error: existsErr } = await existsQ.limit(1);
   if (existsErr) return NextResponse.json({ ok: false, error: existsErr.message }, { status: 500 });
@@ -392,6 +394,23 @@ export async function POST(req: Request) {
   const existingRow = Array.isArray(existing) && existing.length > 0 ? (existing[0] as any) : null;
   const existingId = existingRow?.id ?? null;
   const existingCreatedBy = (existingRow?.created_by_username ?? null) as string | null;
+
+  // Non permettere di spostare involontariamente una sessione su un'altra categoria.
+  // In tal caso la unique key sugli header sarebbe la stessa, ma le righe no.
+  if (
+    isRapid && existingId &&
+    ((existingRow?.category_id ?? null) !== category_id ||
+      (existingRow?.subcategory_id ?? null) !== subcategory_id)
+  ) {
+    return NextResponse.json(
+      {
+        ok: false,
+        code: "SESSION_CATEGORY_MISMATCH",
+        error: "Questa sessione appartiene a un'altra categoria o sottocategoria. Crea un nuovo inventario per cambiarla.",
+      },
+      { status: 409 }
+    );
+  }
 
   let existingRowsCount = 0;
 

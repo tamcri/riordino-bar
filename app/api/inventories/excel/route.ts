@@ -451,270 +451,71 @@ export async function GET(req: Request) {
   }
 
   // =========================
-  // PATH B: compatibilità vecchia (pv_id + date + category/subcategory)
+  // PATH B: compatibilita con link precedenti senza header_id.
+  // Non sommare mai le righe di sessioni diverse: risolvi prima un solo header.
   // =========================
   const pv_id_qs = (url.searchParams.get("pv_id") || "").trim();
-
-  const category_id_raw = normNullParam(url.searchParams.get("category_id"));
-  const category_id: string | null = category_id_raw;
-
-  const subcategory_id_raw = normNullParam(url.searchParams.get("subcategory_id"));
-  const subcategory_id: string | null = subcategory_id_raw;
-
+  const category_id = normNullParam(url.searchParams.get("category_id"));
+  const subcategory_id = normNullParam(url.searchParams.get("subcategory_id"));
   const inventory_date = (url.searchParams.get("inventory_date") || "").trim();
+  const rapid_session_id = normNullParam(url.searchParams.get("rapid_session_id"));
 
-  if (category_id !== null && !isUuid(category_id)) {
+  if (category_id && !isUuid(category_id)) {
     return NextResponse.json({ ok: false, error: "category_id non valido" }, { status: 400 });
   }
   if (subcategory_id && !isUuid(subcategory_id)) {
-    return NextResponse.json(
-      { ok: false, error: "subcategory_id non valido" },
-      { status: 400 }
-    );
+    return NextResponse.json({ ok: false, error: "subcategory_id non valido" }, { status: 400 });
+  }
+  if (subcategory_id && !category_id) {
+    return NextResponse.json({ ok: false, error: "La sottocategoria richiede una categoria" }, { status: 400 });
+  }
+  if (rapid_session_id && !isUuid(rapid_session_id)) {
+    return NextResponse.json({ ok: false, error: "rapid_session_id non valido" }, { status: 400 });
   }
   if (!isIsoDate(inventory_date)) {
-    return NextResponse.json(
-      { ok: false, error: "inventory_date non valida (YYYY-MM-DD)" },
-      { status: 400 }
-    );
+    return NextResponse.json({ ok: false, error: "inventory_date non valida (YYYY-MM-DD)" }, { status: 400 });
   }
 
-  let effectivePvId = pv_id_qs;
-
-  if (session.role === "punto_vendita") {
-    effectivePvId = pvFromSession || "";
-  } else {
-    if (!isUuid(effectivePvId)) {
-      return NextResponse.json({ ok: false, error: "pv_id non valido" }, { status: 400 });
-    }
+  const effectivePvId = session.role === "punto_vendita" ? pvFromSession || "" : pv_id_qs;
+  if (!isUuid(effectivePvId)) {
+    return NextResponse.json({ ok: false, error: "pv_id non valido" }, { status: 400 });
   }
-
-  const pvRes = await supabaseAdmin
-    .from("pvs")
-    .select("id, code, name")
-    .eq("id", effectivePvId)
-    .maybeSingle();
-
-  if (pvRes.error) return NextResponse.json({ ok: false, error: pvRes.error.message }, { status: 500 });
-
-  const pvLabel = pvRes.data
-    ? `${(pvRes.data as any).code} — ${(pvRes.data as any).name}`
-    : effectivePvId;
-
-  let categoryName = "Tutte";
-  if (category_id) {
-    const catRes = await supabaseAdmin
-      .from("categories")
-      .select("id, name")
-      .eq("id", category_id)
-      .maybeSingle();
-
-    if (catRes.error) return NextResponse.json({ ok: false, error: catRes.error.message }, { status: 500 });
-    categoryName = (catRes.data as any)?.name ?? "";
-  }
-
-  let subcategoryName = "—";
-  if (subcategory_id) {
-    const subRes = await supabaseAdmin
-      .from("subcategories")
-      .select("id, name")
-      .eq("id", subcategory_id)
-      .maybeSingle();
-
-    if (subRes.error) return NextResponse.json({ ok: false, error: subRes.error.message }, { status: 500 });
-    subcategoryName = (subRes.data as any)?.name ?? "";
+  if (session.role === "punto_vendita" && pv_id_qs && pv_id_qs !== effectivePvId) {
+    return NextResponse.json({ ok: false, error: "Non autorizzato" }, { status: 403 });
   }
 
   let hq = supabaseAdmin
     .from("inventories_headers")
-    .select("id, operatore")
+    .select("id")
     .eq("pv_id", effectivePvId)
     .eq("inventory_date", inventory_date);
 
-  if (category_id) hq = hq.eq("category_id", category_id);
-  else hq = hq.is("category_id", null);
+  hq = category_id ? hq.eq("category_id", category_id) : hq.is("category_id", null);
+  hq = subcategory_id ? hq.eq("subcategory_id", subcategory_id) : hq.is("subcategory_id", null);
+  if (rapid_session_id) hq = hq.eq("rapid_session_id", rapid_session_id);
 
-  if (subcategory_id) hq = hq.eq("subcategory_id", subcategory_id);
-  else hq = hq.is("subcategory_id", null);
-
-  const { data: header, error: headerErr } = await hq
-    .order("id", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  if (headerErr) return NextResponse.json({ ok: false, error: headerErr.message }, { status: 500 });
-
-  const operatore = ((header as any)?.operatore || "").toString().trim() || "—";
-
-  let q = supabaseAdmin
-    .from("inventories")
-    .select("item_id, qty, qty_gr, qty_ml, created_by_username")
-    .eq("pv_id", effectivePvId)
-    .eq("inventory_date", inventory_date);
-
-  if (category_id) q = q.eq("category_id", category_id);
-  else q = q.is("category_id", null);
-
-  if (subcategory_id) q = q.eq("subcategory_id", subcategory_id);
-  else q = q.is("subcategory_id", null);
-
-  if (session.role === "punto_vendita") {
-    q = q.eq("created_by_username", session.username);
+  // Due header bastano per riconoscere una richiesta ambigua.
+  const { data: matchingHeaders, error: matchingErr } = await hq.limit(2);
+  if (matchingErr) {
+    return NextResponse.json({ ok: false, error: matchingErr.message }, { status: 500 });
+  }
+  if (!matchingHeaders?.length) {
+    return NextResponse.json({ ok: false, error: "Inventario non trovato" }, { status: 404 });
+  }
+  if (matchingHeaders.length !== 1) {
+    return NextResponse.json(
+      {
+        ok: false,
+        code: "INVENTORY_AMBIGUOUS",
+        error: "Esistono piu inventari per questi filtri. Apri lo Storico e scarica l'Excel del singolo inventario.",
+      },
+      { status: 409 }
+    );
   }
 
-  const { data: invRows, error: invErr } = await q;
-  if (invErr) return NextResponse.json({ ok: false, error: invErr.message }, { status: 500 });
-
-  const inv = (invRows || []) as any[];
-
-  const itemIds = Array.from(
-    new Set(
-      inv
-        .map((r) => String(r?.item_id ?? "").trim())
-        .filter((id) => isUuid(id))
-    )
-  );
-
-  const itemsMap = new Map<
-    string,
-    { code: string; description: string; category_id: string | null; subcategory_id: string | null }
-  >();
-
-  if (itemIds.length > 0) {
-    const { data: items, error: itemsErr } = await supabaseAdmin
-      .from("items")
-      .select("id, code, description, category_id, subcategory_id")
-      .in("id", itemIds);
-
-    if (itemsErr) return NextResponse.json({ ok: false, error: itemsErr.message }, { status: 500 });
-
-    for (const it of (items || []) as any[]) {
-      const id = String(it?.id ?? "").trim();
-      if (!isUuid(id)) continue;
-
-      itemsMap.set(id, {
-        code: String(it?.code ?? ""),
-        description: String(it?.description ?? ""),
-        category_id: it?.category_id ? String(it.category_id) : null,
-        subcategory_id: it?.subcategory_id ? String(it.subcategory_id) : null,
-      });
-    }
-  }
-
-  const catIds = Array.from(
-    new Set(
-      Array.from(itemsMap.values())
-        .map((x) => x.category_id)
-        .filter((x): x is string => !!x && isUuid(x))
-    )
-  );
-  const subIds = Array.from(
-    new Set(
-      Array.from(itemsMap.values())
-        .map((x) => x.subcategory_id)
-        .filter((x): x is string => !!x && isUuid(x))
-    )
-  );
-
-  const catNameById = new Map<string, string>();
-  const subNameById = new Map<string, string>();
-
-  if (catIds.length > 0) {
-    const { data: cats, error: catsErr } = await supabaseAdmin
-      .from("categories")
-      .select("id, name")
-      .in("id", catIds);
-
-    if (catsErr) return NextResponse.json({ ok: false, error: catsErr.message }, { status: 500 });
-
-    for (const c of (cats || []) as any[]) {
-      const id = String(c?.id ?? "").trim();
-      if (!isUuid(id)) continue;
-      catNameById.set(id, String(c?.name ?? "").trim());
-    }
-  }
-
-  if (subIds.length > 0) {
-    const { data: subs, error: subsErr } = await supabaseAdmin
-      .from("subcategories")
-      .select("id, name")
-      .in("id", subIds);
-
-    if (subsErr) return NextResponse.json({ ok: false, error: subsErr.message }, { status: 500 });
-
-    for (const s of (subs || []) as any[]) {
-      const id = String(s?.id ?? "").trim();
-      if (!isUuid(id)) continue;
-      subNameById.set(id, String(s?.name ?? "").trim());
-    }
-  }
-
-  const lines = inv
-    .map((r: any) => {
-      const itemId = String(r?.item_id ?? "").trim();
-      const it = itemsMap.get(itemId);
-
-      const pz = Number(r?.qty ?? 0);
-      const gr = Number(r?.qty_gr ?? 0);
-      const ml = Number(r?.qty_ml ?? 0);
-
-      const cid = it?.category_id ?? null;
-      const sid = it?.subcategory_id ?? null;
-
-      const cname = cid ? catNameById.get(cid) || "" : "";
-      const sname = sid ? subNameById.get(sid) || "" : "";
-
-      return {
-        code: it?.code ?? "",
-        description: it?.description ?? "",
-        qty: Number.isFinite(pz) ? pz : 0,
-        qty_gr: Number.isFinite(gr) ? gr : 0,
-        qty_ml: Number.isFinite(ml) ? ml : 0,
-        category_name: cname || null,
-        subcategory_name: sname || null,
-      };
-    })
-    .filter((x: any) => {
-      const pz = Number(x.qty || 0);
-      const gr = Number(x.qty_gr || 0);
-      const ml = Number(x.qty_ml || 0);
-      return (
-        (Number.isFinite(pz) && pz > 0) ||
-        (Number.isFinite(gr) && gr > 0) ||
-        (Number.isFinite(ml) && ml > 0)
-      );
-    });
-
-  lines.sort((a: any, b: any) => {
-    const da = String(a.description ?? "").trim();
-    const db = String(b.description ?? "").trim();
-    const cmp = da.localeCompare(db, "it", { sensitivity: "base" });
-    if (cmp !== 0) return cmp;
-    return String(a.code ?? "").localeCompare(String(b.code ?? ""), "it", {
-      sensitivity: "base",
-    });
-  });
-
-  const xlsx = await buildInventoryXlsx(
-    { inventoryDate: inventory_date, operatore, pvLabel, categoryName, subcategoryName },
-    lines
-  );
-
-  const pvCode = (pvRes.data as any)?.code ?? "PV";
-  const catSlug = category_id ? "CAT" : "TUTTE";
-  const filename = `inventario_${pvCode}_${catSlug}_${inventory_date}.xlsx`;
-
-  return new NextResponse(new Uint8Array(xlsx), {
-    status: 200,
-    headers: {
-      "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      "content-disposition": `attachment; filename="${filename}"`,
-      "cache-control": "no-store",
-    },
-  });
+  // Riutilizzo il percorso A: il filtro sulle righe avverra per l'esatta
+  // combinazione PV/data/categoria/sottocategoria/sessione dell'header.
+  const exactUrl = new URL(req.url);
+  exactUrl.searchParams.set("header_id", matchingHeaders[0].id);
+  return GET(new Request(exactUrl.toString(), { headers: req.headers }));
 }
-
-
-
-
-

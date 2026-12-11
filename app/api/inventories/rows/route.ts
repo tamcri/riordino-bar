@@ -61,9 +61,9 @@ export async function GET(req: Request) {
     const pv_id = String(url.searchParams.get("pv_id") ?? "").trim();
     const inventory_date = String(url.searchParams.get("inventory_date") ?? "").trim();
 
-    // category_id per /rows:
-    // - "null" / "" => Rapido (NULL)
-    // - UUID => Standard
+    // La categoria identifica il gruppo merceologico, non la modalita' Rapido.
+    // Un inventario Rapido puo' avere categoria e sottocategoria valorizzate.
+    // rapid_session_id identifica la sessione; NULL indica un inventario legacy/Standard.
     const categoryParamPresent = url.searchParams.has("category_id");
     const categoryRaw = String(url.searchParams.get("category_id") ?? "").trim();
     const categoryLower = categoryRaw.toLowerCase();
@@ -95,7 +95,9 @@ export async function GET(req: Request) {
     if (isCashOnlyProfile(access)) throw new Error("FORBIDDEN");
     await requirePvAccess(access, pv_id, "read");
 
-    const isRapidRequest = category_id === null;
+    // Sessioni con UUID: leggere esclusivamente la sessione richiesta.
+    // Non includere mai righe legacy (rapid_session_id NULL) nella stessa risposta.
+    const hasRapidSession = rapid_session_id !== null;
 
     // ✅ Query base
     let q = supabaseAdmin
@@ -124,27 +126,21 @@ export async function GET(req: Request) {
       .eq("pv_id", pv_id)
       .eq("inventory_date", inventory_date);
 
-    if (isRapidRequest) {
-      // ✅ Rapido: filtro SOLO su category_id NULL e sessione
-      // ❌ NON filtrare subcategory_id: i dati storici possono averla sporca e altrimenti perdi righe.
-      q = q.is("category_id", null);
+    if (category_id) q = q.eq("category_id", category_id);
+    else q = q.is("category_id", null);
 
-      if (rapid_session_id) {
-  // ✅ Legacy fix: alcuni inventari vecchi hanno righe con rapid_session_id NULL
-  // In riapertura vogliamo vedere TUTTE le righe dell’inventario (sessione + null)
-  q = q.or(`rapid_session_id.eq.${rapid_session_id},rapid_session_id.is.null`);
-} else {
-  q = q.is("rapid_session_id", null);
-}
-    } else {
-      // Standard
-      q = q.eq("category_id", category_id);
-
+    if (hasRapidSession) {
+      q = q.eq("rapid_session_id", rapid_session_id);
       if (subcategory_id) q = q.eq("subcategory_id", subcategory_id);
       else q = q.is("subcategory_id", null);
-
-      // Standard: rapid_session_id deve essere NULL
+    } else {
+      // Inventari storici senza sessione: compatibilita' con le vecchie righe
+      // Rapido senza categoria, che talvolta hanno subcategory_id valorizzata.
       q = q.is("rapid_session_id", null);
+      if (category_id !== null) {
+        if (subcategory_id) q = q.eq("subcategory_id", subcategory_id);
+        else q = q.is("subcategory_id", null);
+      }
     }
 
     const { data, error, count } = await q;
@@ -193,19 +189,19 @@ export async function GET(req: Request) {
         .eq("pv_id", pv_id)
         .eq("inventory_date", inventory_date);
 
-      if (isRapidRequest) {
-  hq = hq.is("category_id", null);
+      if (category_id) hq = hq.eq("category_id", category_id);
+      else hq = hq.is("category_id", null);
 
-  if (rapid_session_id) {
-    hq = hq.or(`rapid_session_id.eq.${rapid_session_id},rapid_session_id.is.null`);
-  } else {
-    hq = hq.is("rapid_session_id", null);
-  }
-} else {
-        hq = hq.eq("category_id", category_id);
+      if (hasRapidSession) {
+        hq = hq.eq("rapid_session_id", rapid_session_id);
         if (subcategory_id) hq = hq.eq("subcategory_id", subcategory_id);
         else hq = hq.is("subcategory_id", null);
+      } else {
         hq = hq.is("rapid_session_id", null);
+        if (category_id !== null) {
+          if (subcategory_id) hq = hq.eq("subcategory_id", subcategory_id);
+          else hq = hq.is("subcategory_id", null);
+        }
       }
 
       const { data: hdata } = await hq.maybeSingle();

@@ -105,11 +105,11 @@ function makeKey(
   const cat = category_id ?? "__NULL__";
   const sub = subcategory_id ?? "__NULL__";
 
-  if (category_id === null) {
-    const rs = (rapid_session_id || "").trim() || "__NOSESSION__";
-    return `${pv_id}|${cat}|${sub}|${inventory_date}|${rs}`;
-  }
-
+  // Le sessioni rapide sono distinte SEMPRE, anche con categoria valorizzata.
+  // Gli inventari storici senza sessione conservano la chiave per PV/categoria/
+  // sottocategoria/data (comportamento Standard precedente).
+  const rs = (rapid_session_id || "").trim();
+  if (rs) return `${pv_id}|${cat}|${sub}|${inventory_date}|${rs}`;
   return `${pv_id}|${cat}|${sub}|${inventory_date}`;
 }
 
@@ -196,12 +196,10 @@ export async function GET(req: Request) {
     if (effectivePvId) q = q.eq("pv_id", effectivePvId);
     else q = q.in("pv_id", visiblePvIds);
 
-    if (session.role === "punto_vendita") {
-      q = q.is("category_id", null).is("subcategory_id", null);
-    } else {
-      if (category_id_filter === null) q = q.is("category_id", null);
-      else if (typeof category_id_filter === "string") q = q.eq("category_id", category_id_filter);
-    }
+    // I PV vedono anche gli inventari rapidi con categoria/sottocategoria.
+    // La visibilità dei PV autorizzati è già applicata tramite effectivePvId.
+    if (category_id_filter === null) q = q.is("category_id", null);
+    else if (typeof category_id_filter === "string") q = q.eq("category_id", category_id_filter);
 
     if (subcategory_id) q = q.eq("subcategory_id", subcategory_id);
     if (dateFrom) q = q.gte("inventory_date", dateFrom);
@@ -339,12 +337,9 @@ export async function GET(req: Request) {
     if (effectivePvId) hq = hq.eq("pv_id", effectivePvId);
     else hq = hq.in("pv_id", visiblePvIds);
 
-    if (session.role === "punto_vendita") {
-      hq = hq.is("category_id", null).is("subcategory_id", null);
-    } else {
-      if (category_id_filter === null) hq = hq.is("category_id", null);
-      else if (typeof category_id_filter === "string") hq = hq.eq("category_id", category_id_filter);
-    }
+    // Stesso filtro delle righe, per associare gli header alla sessione esatta.
+    if (category_id_filter === null) hq = hq.is("category_id", null);
+    else if (typeof category_id_filter === "string") hq = hq.eq("category_id", category_id_filter);
 
     if (subcategory_id) hq = hq.eq("subcategory_id", subcategory_id);
     if (dateFrom) hq = hq.gte("inventory_date", dateFrom);

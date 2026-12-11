@@ -305,37 +305,20 @@ export async function DELETE(req: Request) {
     );
   }
 
-  const rapid_session_id =
-    (heads?.[0] as any)?.rapid_session_id
-      ? String((heads?.[0] as any)?.rapid_session_id).trim()
-      : "";
-
-  let delRowsQ: any = baseFilter(supabaseAdmin.from("inventories").delete());
-  if (rapid_session_id && isUuid(rapid_session_id)) {
-    delRowsQ = delRowsQ.eq("rapid_session_id", rapid_session_id);
-  } else {
-    delRowsQ = delRowsQ.is("rapid_session_id", null);
+  // Compatibilita con i vecchi client che inviano PV/data/categoria.
+  // Dopo avere accertato che esiste un solo header, utilizziamo SEMPRE
+  // il percorso sicuro per header_id. Evitiamo cosi cancellazioni ampie
+  // di headers e manteniamo la pulizia delle tabelle correlate.
+  const onlyHeaderId = String((heads?.[0] as any)?.id ?? "").trim();
+  if (!isUuid(onlyHeaderId)) {
+    return NextResponse.json(
+      { ok: false, error: "ID inventario non valido; eliminazione bloccata." },
+      { status: 500 }
+    );
   }
 
-  const { data: delRowsData, error: delRowsErr } = await delRowsQ.select("id");
-  if (delRowsErr) {
-    return NextResponse.json({ ok: false, error: delRowsErr.message }, { status: 500 });
-  }
-  const rowsDeleted = Array.isArray(delRowsData) ? delRowsData.length : 0;
-
-  const delHeadQ = baseFilter(supabaseAdmin.from("inventories_headers").delete());
-  const { data: delHeadData, error: delHeadErr } = await delHeadQ.select("id");
-  if (delHeadErr) {
-    return NextResponse.json({ ok: false, error: delHeadErr.message }, { status: 500 });
-  }
-  const headersDeleted = Array.isArray(delHeadData) ? delHeadData.length : 0;
-
-  return NextResponse.json({
-    ok: true,
-    deleted: {
-      inventories: rowsDeleted,
-      inventories_headers: headersDeleted,
-    },
-  });
+  const targetUrl = new URL(req.url);
+  targetUrl.search = "";
+  targetUrl.searchParams.set("header_id", onlyHeaderId);
+  return DELETE(new Request(targetUrl.toString(), { method: "DELETE" }));
 }
-

@@ -154,6 +154,28 @@ function writeRapidSessionToStorage(pvId: string, dateISO: string, sessionId: st
   }
 }
 
+// Preferenze e bozza dell'intestazione User: servono anche dopo F5.
+type UserRapidHeaderState = {
+  pvId?: string;
+  inventoryDate?: string;
+  operatore?: string;
+  categoryNote?: string;
+  categoryId?: string;
+  subcategoryId?: string;
+  rapidSessionId?: string;
+};
+const USER_RAPID_HEADER_KEY = "inv_user_header_state_v2";
+function readUserRapidHeader(): UserRapidHeaderState | null {
+  try {
+    const raw = localStorage.getItem(USER_RAPID_HEADER_KEY);
+    return raw ? JSON.parse(raw) as UserRapidHeaderState : null;
+  } catch { return null; }
+}
+function writeUserRapidHeader(value: UserRapidHeaderState) {
+  try { localStorage.setItem(USER_RAPID_HEADER_KEY, JSON.stringify(value)); }
+  catch { /* salvataggio locale facoltativo */ }
+}
+
 function mlToLitriLabel(ml: number) {
   const l = ml / 1000;
   return `${l.toFixed(1)} L`;
@@ -301,6 +323,7 @@ export default function InventoryClient() {
 
   // ✅ evita di sovrascrivere la bozza con stato vuoto durante il primo mount / F5
   const didHydrateDraftRef = useRef(false);
+  const [didRestoreHeader, setDidRestoreHeader] = useState(false);
 
   // ✅ valori iniziali da URL (per evitare override dei default al primo load)
   const initFromUrlValuesRef = useRef<{ pvId?: string; categoryId?: string; subcategoryId?: string } | null>(null);
@@ -311,6 +334,26 @@ export default function InventoryClient() {
   const openMlRef = useRef<Record<string, string>>({});
   const totalMlRef = useRef<Record<string, string>>({});
   const mlModeRef = useRef<Record<string, MlInputMode>>({});
+
+  // L'URL dello storico prevale sempre sullo stato locale.
+  useEffect(() => {
+    try {
+      if (searchParams?.get("reopen") === "1") return;
+      const st = readUserRapidHeader();
+      if (!st) return;
+      if (st.pvId && isUuid(st.pvId)) {
+        skipNextPvResetRef.current = true;
+        setPvId(st.pvId);
+      }
+      if (st.inventoryDate && isIsoDate(st.inventoryDate)) setInventoryDate(st.inventoryDate);
+      if (typeof st.operatore === "string") setOperatore(st.operatore);
+      if (typeof st.categoryNote === "string") setCategoryNote(st.categoryNote);
+      if (isUuid(st.categoryId || "")) setCategoryId(st.categoryId!);
+      if (isUuid(st.subcategoryId || "")) setSubcategoryId(st.subcategoryId!);
+      if (isUuid(st.rapidSessionId || "")) setRapidSessionId(st.rapidSessionId!);
+    } finally { setDidRestoreHeader(true); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     qtyPzRef.current = qtyPzMap;
@@ -328,22 +371,15 @@ export default function InventoryClient() {
     mlModeRef.current = mlModeMap;
   }, [mlModeMap]);
 
+  // Una sessione conclusa non va mai riletta dalla vecchia chiave di storage.
   useEffect(() => {
-  // ✅ se sto riaprendo da storico con sessione in URL, NON tocco niente
-  if (rapidSessionFromUrlRef.current) return;
+    if (!didRestoreHeader || !didInitFromUrlRef.current || reopenModeRef.current) return;
+    writeUserRapidHeader({ pvId, inventoryDate, operatore, categoryNote, categoryId, subcategoryId, rapidSessionId });
+    if (pvId && isIsoDate(inventoryDate) && isUuid(rapidSessionId)) {
+      writeRapidSessionToStorage(pvId, inventoryDate, rapidSessionId);
+    }
+  }, [didRestoreHeader, pvId, inventoryDate, operatore, categoryNote, categoryId, subcategoryId, rapidSessionId]);
 
-  if (!pvId) return;
-  if (!inventoryDate || !isIsoDate(inventoryDate)) return;
-
-  // ✅ Opzione A:
-  // non riuso mai la rapid_session_id da localStorage,
-  // altrimenti rischio di riprendere una vecchia sessione
-  // e il backend la vede come lo stesso inventario.
-  if (isUuid(rapidSessionId)) {
-    writeRapidSessionToStorage(pvId, inventoryDate, rapidSessionId);
-  }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-}, [pvId, inventoryDate, rapidSessionId]);
   // ✅ in RAPIDO calcolo “attivo” usando gli STATE (non i ref),
   // così la lista Scansionati si aggiorna immediatamente (senza lag/race)
   function isActiveFromState(it: Item) {
@@ -423,20 +459,26 @@ export default function InventoryClient() {
     }
   }
 
-  // ✅ HARD RULE: in Rapido non esistono categorie/sottocategorie
-  function forceRapidCategoryNull() {
-    // UI: in Rapido la categoria resta “Nessuna (Tutte)”
-    setCategoryId("");
+  // La sessione identifica l'inventario; categoria e sottocategoria filtrano la ricerca.
+  const searchableItems = useMemo(() => items.filter((it) => {
+    if (categoryId && it.category_id !== categoryId) return false;
+    if (subcategoryId && it.subcategory_id !== subcategoryId) return false;
+    return true;
+  }), [items, categoryId, subcategoryId]);
 
-    // ✅ In Rapido NON usiamo subcategoryId (nel DB resta NULL)
-    setSubcategoryId("");
+  function changeInventoryCategory(nextCategory: string, nextSubcategory = "") {
+    if (scannedIds.length > 0 || items.some((it) => isActiveFromState(it))) {
+      setError("Per cambiare categoria con articoli gia' conteggiati, salva oppure premi Nuovo / Pulisci.");
+      return;
+    }
+    setCategoryId(nextCategory);
+    setSubcategoryId(nextSubcategory);
+    setSearch("");
+    setFocusItemId(null);
+    setSuggestionsOpen(false);
+    setMsg(null);
+    setError(null);
   }
-
-  // ✅ appena montiamo la pagina: in Rapido categoria sempre vuota
-  useEffect(() => {
-    forceRapidCategoryNull();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   // ✅ RESET COMPLETO quando cambio PV
 useEffect(() => {
@@ -451,6 +493,8 @@ useEffect(() => {
   // reset totale come "Nuovo / Pulisci"
   setOperatore("");
   setCategoryNote("");
+  setCategoryId("");
+  setSubcategoryId("");
 
   setSearch("");
   setScannedIds([]);
@@ -499,46 +543,28 @@ useEffect(() => {
     reopenActionModeRef.current = nextReopenActionMode;
     setReopenActionMode(nextReopenActionMode);
 
-    // ✅ supporto riapertura Rapido esplicita
-    const m = (searchParams?.get("mode") || "").trim().toLowerCase();
-    const isRapidUrl = m === "rapid";
+    const isReopen = searchParams?.get("reopen") === "1";
+    const sessionRaw = (searchParams?.get("rapid_session_id") || "").trim();
+    const rapidId = isUuid(sessionRaw) ? sessionRaw : "";
+    const catRaw = (searchParams?.get("category_id") || "").trim();
+    const subRaw = (searchParams?.get("subcategory_id") || "").trim();
+    const nextCat = isUuid(catRaw) ? catRaw : "";
+    const nextSub = isUuid(subRaw) ? subRaw : "";
 
-    // ✅ supporto riapertura Rapido
-    const rapidFromQs = (searchParams?.get("rapid_session_id") || "").trim();
-    // compat vecchia: alcuni link mettono la sessione in subcategory_id
-    const rapidLegacy = (searchParams?.get("subcategory_id") || "").trim();
-
-    const rapidId = isUuid(rapidFromQs)
-      ? rapidFromQs
-      : isUuid(rapidLegacy)
-      ? rapidLegacy
-      : "";
-
-    // ✅ memorizzo se la sessione arriva dall'URL
-    rapidSessionFromUrlRef.current = !!rapidId;
-
-    if (isRapidUrl && rapidId) {
-      setRapidSessionId(rapidId);
-    } else if (isRapidUrl) {
-      // ✅ inventario Rapido legacy: in DB rapid_session_id è NULL
-      // Non genero una sessione nuova qui, altrimenti non vedresti gli scansionati al reopen.
-      setRapidSessionId("");
-    }
-
-    // ✅ Reopen: Standard richiede pv+cat+date, Rapido richiede pv+date
-    reopenModeRef.current = isRapidUrl ? !!(pv && date) : false;
-
-    // ✅ Rapido fisso: se URL dice rapid, applico solo vista + categorie null
-    if (isRapidUrl) {
+    rapidSessionFromUrlRef.current = isReopen && !!rapidId;
+    reopenModeRef.current = isReopen && !!(pv && date);
+    if (isReopen) {
+      setRapidSessionId(rapidId); // legacy: senza sessione si puo' leggere, non risalvare come nuovo
       setRapidView("scan");
-      forceRapidCategoryNull();
+      setCategoryId(nextCat);
+      setSubcategoryId(nextSub);
+      const note = (searchParams?.get("label") || "").trim();
+      if (note) setCategoryNote(note);
     }
-
     initFromUrlValuesRef.current = {
       pvId: pv || undefined,
-      // in rapido sempre vuoto
-      categoryId: isRapidUrl ? "" : undefined,
-      subcategoryId: isRapidUrl ? "" : undefined,
+      categoryId: isReopen ? nextCat : undefined,
+      subcategoryId: isReopen ? nextSub : undefined,
     };
 
     if (pv) {
@@ -593,10 +619,9 @@ useEffect(() => {
   }, [inventoryMode]);
 
   const canSave = useMemo(() => {
-    // in rapido non c'è categoria
-    const catOk = inventoryMode === "rapid" ? true : !!categoryId;
-    return !!operatore.trim() && !!pvId && catOk && items.length > 0;
-  }, [operatore, pvId, categoryId, items.length, inventoryMode]);
+    return !!operatore.trim() && !!categoryNote.trim() && !!pvId && !!categoryId &&
+      (scannedIds.length > 0 || deletedItemIds.length > 0) && isUuid(rapidSessionId);
+  }, [operatore, categoryNote, pvId, categoryId, scannedIds.length, deletedItemIds.length, rapidSessionId]);
 
   const draftKey = useMemo(() => {
     if (inventoryMode === "rapid") {
@@ -874,13 +899,15 @@ useEffect(() => {
     const digits = onlyDigits(qRaw);
     const isLikelyBarcode = digits.length >= 8;
 
-    const scored = items
+    const gvMatch = isLikelyBarcode ? findGrattaEVinciByBarcode(qRaw, searchableItems) : undefined;
+    const scored = searchableItems
       .map((it) => {
         const code = String(it.code || "").toLowerCase();
         const desc = String(it.description || "").toLowerCase();
         const bc = String(it.barcode || "").toLowerCase();
 
         let score = 0;
+        if (gvMatch?.id === it.id) score += 1100;
 
         if (isLikelyBarcode) {
           const bcDigits = onlyDigits(bc);
@@ -907,30 +934,33 @@ useEffect(() => {
       .map((x) => x.it);
 
     return scored;
-  }, [inventoryMode, focusItemId, search, items]);
+  }, [inventoryMode, focusItemId, search, searchableItems]);
 
   const filteredItems = useMemo(() => {
     if (focusItemId) {
-      const it = items.find((x) => x.id === focusItemId);
+      const it = searchableItems.find((x) => x.id === focusItemId);
       return it ? [it] : [];
     }
 
     const raw = search.trim();
-    if (!raw) return items;
+    if (!raw) return searchableItems;
 
     const t = raw.toLowerCase();
     const digits = onlyDigits(raw);
     const isLikelyBarcode = digits.length >= 8;
 
     if (isLikelyBarcode) {
-      const exact = items.filter((it) => {
+      const exact = searchableItems.filter((it) => {
         const bcDigits = onlyDigits(String(it.barcode ?? ""));
         const codeDigits = onlyDigits(String(it.code ?? ""));
         return (bcDigits && bcDigits === digits) || (codeDigits && codeDigits === digits);
       });
       if (exact.length > 0) return exact;
 
-      return items.filter((it) => {
+      const gvMatch = findGrattaEVinciByBarcode(raw, searchableItems);
+      if (gvMatch) return [gvMatch];
+
+      return searchableItems.filter((it) => {
         const code = String(it.code || "").toLowerCase();
         const desc = String(it.description || "").toLowerCase();
         const bc = String(it.barcode || "").toLowerCase();
@@ -939,13 +969,13 @@ useEffect(() => {
       });
     }
 
-    return items.filter((it) => {
+    return searchableItems.filter((it) => {
       const code = String(it.code || "").toLowerCase();
       const desc = String(it.description || "").toLowerCase();
       const bc = String(it.barcode || "").toLowerCase();
       return code.includes(t) || desc.includes(t) || bc.includes(t);
     });
-  }, [items, search, focusItemId]);
+  }, [searchableItems, search, focusItemId]);
 
   const scannedItems = useMemo(() => {
     // ✅ In RAPIDO: non mi fido di scannedIds (può svuotarsi per reset/draft/reopen).
@@ -1416,6 +1446,7 @@ useEffect(() => {
     const qNorm = normText(raw);
 
     if (!qNorm) return;
+    if (!categoryId) { setError("Seleziona prima una categoria."); return; }
 
     console.log("[SEARCH DEBUG]", {
       qNorm,
@@ -1429,14 +1460,14 @@ useEffect(() => {
     let found: Item | undefined;
 
     if (isLikelyBarcode) {
-      found = items.find((it) => {
+      found = searchableItems.find((it) => {
         const bcDigits = onlyDigits(normText(it.barcode));
         const codeDigits = onlyDigits(normText(it.code));
         return (bcDigits && bcDigits === digits) || (codeDigits && codeDigits === digits);
       });
 
       if (!found) {
-        found = items.find((it) => {
+        found = searchableItems.find((it) => {
           const bcDigits = onlyDigits(normText(it.barcode));
           return digits && bcDigits.includes(digits);
         });
@@ -1445,25 +1476,25 @@ useEffect(() => {
       // Solo dopo la ricerca completa, riconosco i barcode G&V da 14/16 cifre.
       // Il barcode in anagrafica resta il codice articolo di quattro cifre.
       if (!found) {
-        found = findGrattaEVinciByBarcode(raw, items);
+        found = findGrattaEVinciByBarcode(raw, searchableItems);
       }
     } else {
       // 1) match esatto su CODE
-      found = items.find((it) => normText(it.code) === qNorm);
+      found = searchableItems.find((it) => normText(it.code) === qNorm);
 
       // 2) startsWith su CODE
       if (!found) {
-        found = items.find((it) => normText(it.code).startsWith(qNorm));
+        found = searchableItems.find((it) => normText(it.code).startsWith(qNorm));
       }
 
       // 3) includes su DESCRIZIONE
       if (!found) {
-        found = items.find((it) => normText(it.description).includes(qNorm));
+        found = searchableItems.find((it) => normText(it.description).includes(qNorm));
       }
 
       // 4) includes su CODE (fallback)
       if (!found) {
-        found = items.find((it) => normText(it.code).includes(qNorm));
+        found = searchableItems.find((it) => normText(it.code).includes(qNorm));
       }
     }
 
@@ -1473,6 +1504,8 @@ useEffect(() => {
     if (!found) {
       // ✅ se sembra un barcode, apro flusso di associazione
       if (isLikelyBarcode && digits) {
+        const foundOutside = items.some((it) => onlyDigits(String(it.barcode ?? "")) === digits || onlyDigits(String(it.code ?? "")) === digits) || !!findGrattaEVinciByBarcode(raw, items);
+        if (foundOutside) { setError("Articolo non appartenente alla categoria selezionata."); return; }
         setMsg(null);
         setError(null);
         setUnknownBarcode(digits);
@@ -1514,7 +1547,8 @@ useEffect(() => {
       if (!res.ok || !json?.ok) throw new Error(json?.error || "Errore ricerca articoli");
 
       const rows: Item[] = Array.isArray(json?.rows) ? json.rows : [];
-      setAssocResults(rows);
+      const allowedIds = new Set(searchableItems.map((it) => it.id));
+      setAssocResults(rows.filter((it) => allowedIds.has(it.id)));
     } catch (e: any) {
       setAssocResults([]);
       setAssocError(e?.message || "Errore ricerca articoli");
@@ -1526,6 +1560,10 @@ useEffect(() => {
   async function assignBarcodeToItemPrimary(itemId: string) {
     const bc = String(unknownBarcode || "").trim();
     if (!bc) return;
+    if (!searchableItems.some((it) => it.id === itemId)) {
+      setAssocError("L'articolo deve appartenere alla categoria e sottocategoria selezionate.");
+      return;
+    }
 
     setAssocLoading(true);
     setAssocError(null);
@@ -1578,7 +1616,8 @@ useEffect(() => {
     if (!res.ok || !json?.ok) throw new Error(json?.error || "Errore caricamento PV");
     setPvs(json.rows || []);
     const initPv = initFromUrlValuesRef.current?.pvId;
-    if (!initPv && !pvId && (json.rows?.[0]?.id ?? "")) setPvId(json.rows[0].id);
+    const st = readUserRapidHeader();
+    if (!initPv && !pvId && !(st?.pvId && isUuid(st.pvId)) && (json.rows?.[0]?.id ?? "")) setPvId(json.rows[0].id);
   }
 
   async function loadCategories() {
@@ -1599,7 +1638,6 @@ useEffect(() => {
   async function loadSubcategories(nextCategoryId: string) {
     setSubcategories([]);
 
-    if (inventoryMode === "rapid") return;
     if (!nextCategoryId) return;
 
     const res = await fetch(`/api/subcategories/list?category_id=${encodeURIComponent(nextCategoryId)}`, { cache: "no-store" });
@@ -1609,104 +1647,21 @@ useEffect(() => {
     setFocusItemId(null);
   }
 
-  async function loadItems(nextCategoryId: string, nextSubcategoryId: string) {
-    setItems([]);
-    setQtyPzMap({});
-    setQtyGrMap({});
-    setOpenMlMap({});
-    setTotalMlMap({});
-    setMlModeMap({});
-    setSearch("");
-    setScannedIds([]);
-    setShowAllScanned(false);
-    setAddPzMap({});
-    setAddGrMap({});
-    setAddOpenMlMap({});
-    setAddTotalMlMap({});
-    setHighlightScannedId(null);
-    setFocusItemId(null);
-
-    if (inventoryMode === "rapid" || !nextCategoryId) {
-      if (inventoryMode !== "rapid") return;
-
-      const resAll = await fetch(`/api/items/list_all?limit=10000`, { cache: "no-store" });
-      const jsonAll = await resAll.json().catch(() => null);
-      if (!resAll.ok || !jsonAll?.ok) throw new Error(jsonAll?.error || "Errore caricamento articoli");
-
-      const rowsAll: Item[] = (jsonAll.rows || [])
-  .filter((r: any) => r?.is_active !== false)
-  .map((r: any) => ({
-    ...r,
-    category_id: r?.category_id ?? null,
-    subcategory_id: r?.subcategory_id ?? null,
-    volume_ml_per_unit: r?.volume_ml_per_unit ?? null,
-    um: r?.um ?? null,
-    peso_kg: r?.peso_kg ?? null,
-  }));
-
-      const pz: Record<string, string> = {};
-      const gr: Record<string, string> = {};
-      const open: Record<string, string> = {};
-      const total: Record<string, string> = {};
-      const mode: Record<string, MlInputMode> = {};
-
-      rowsAll.forEach((it) => {
-        pz[it.id] = "";
-        gr[it.id] = "";
-        open[it.id] = "";
-        if (isMlItem(it)) {
-          total[it.id] = "";
-          mode[it.id] = "fixed";
-        }
-      });
-
-      setQtyPzMap(pz);
-      setQtyGrMap(gr);
-      setOpenMlMap(open);
-      setTotalMlMap(total);
-      setMlModeMap(mode);
-
-      setItems(rowsAll);
-      return;
-    }
-
-    const params = new URLSearchParams();
-    params.set("category_id", nextCategoryId);
-    if (nextSubcategoryId) params.set("subcategory_id", nextSubcategoryId);
-    params.set("limit", "1000");
-
-    const res = await fetch(`/api/items/list?${params.toString()}`, { cache: "no-store" });
+  // L'anagrafica si carica una sola volta: cambiare categoria non resetta il conteggio.
+  async function loadItems() {
+    const res = await fetch("/api/items/list_all?limit=10000", { cache: "no-store" });
     const json = await res.json().catch(() => null);
     if (!res.ok || !json?.ok) throw new Error(json?.error || "Errore caricamento articoli");
-
-    const rows: Item[] = (json.rows || []).map((r: any) => ({
-      ...r,
-      volume_ml_per_unit: r?.volume_ml_per_unit ?? null,
-      um: r?.um ?? null,
-      peso_kg: r?.peso_kg ?? null,
-    }));
-
-    const pz: Record<string, string> = {};
-    const gr: Record<string, string> = {};
-    const open: Record<string, string> = {};
-    const total: Record<string, string> = {};
-    const mode: Record<string, MlInputMode> = {};
-
-    rows.forEach((it) => {
-      pz[it.id] = "";
-      gr[it.id] = "";
-      open[it.id] = "";
-      if (isMlItem(it)) {
-        total[it.id] = "";
-        mode[it.id] = "fixed";
-      }
-    });
-
-    setQtyPzMap(pz);
-    setQtyGrMap(gr);
-    setOpenMlMap(open);
-    setTotalMlMap(total);
-    setMlModeMap(mode);
+    const rows: Item[] = (json.rows || [])
+      .filter((r: any) => r?.is_active !== false)
+      .map((r: any) => ({
+        ...r,
+        category_id: r?.category_id ?? null,
+        subcategory_id: r?.subcategory_id ?? null,
+        volume_ml_per_unit: r?.volume_ml_per_unit ?? null,
+        um: r?.um ?? null,
+        peso_kg: r?.peso_kg ?? null,
+      }));
     setItems(rows);
   }
 
@@ -1723,17 +1678,9 @@ useEffect(() => {
       params.set("pv_id", pvId);
       params.set("inventory_date", inventoryDate);
 
-      if (inventoryMode === "rapid") {
-        params.set("category_id", "null");
-        params.set("subcategory_id", "null");
-
-        // ✅ legacy reopen: rapid_session_id può essere vuoto -> forzo "null" così il server carica le righe con rapid_session_id NULL
-        params.set("rapid_session_id", isUuid(rapidSessionId) ? rapidSessionId : "null");
-      } else {
-        params.set("category_id", categoryId);
-        if (subcategoryId) params.set("subcategory_id", subcategoryId);
-        else params.set("subcategory_id", "null");
-      }
+      params.set("category_id", categoryId || "null");
+      params.set("subcategory_id", subcategoryId || "null");
+      params.set("rapid_session_id", isUuid(rapidSessionId) ? rapidSessionId : "null");
 
       const res = await fetch(`/api/inventories/rows?${params.toString()}`, { cache: "no-store" });
       const json = await res.json().catch(() => null);
@@ -1902,44 +1849,32 @@ useEffect(() => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Caricamento articoli indipendente dai filtri.
   useEffect(() => {
     (async () => {
-      setError(null);
-      try {
-        await loadSubcategories(categoryId);
-        await loadItems(categoryId, subcategoryId || initFromUrlValuesRef.current?.subcategoryId || "");
-      } catch (e: any) {
-        setError(e?.message || "Errore");
-      }
+      try { await loadItems(); }
+      catch (e: any) { setError(e?.message || "Errore caricamento articoli"); }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [categoryId, inventoryMode]);
+  }, []);
 
   useEffect(() => {
-    if (inventoryMode === "rapid") return;
-
-    if (!categoryId) return;
     (async () => {
-      setError(null);
-      try {
-        await loadItems(categoryId, subcategoryId || "");
-      } catch (e: any) {
-        setError(e?.message || "Errore");
-      }
+      try { await loadSubcategories(categoryId); }
+      catch (e: any) { setError(e?.message || "Errore caricamento sottocategorie"); }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subcategoryId]);
+  }, [categoryId]);
 
   useEffect(() => {
     if (!pvId || !inventoryDate) return;
     if (!isIsoDate(inventoryDate)) return;
     if (!items.length) return;
 
-    const effCat = inventoryMode === "rapid" ? "null" : categoryId || "";
-    if (!effCat) return;
+    const effCat = categoryId || "null";
 
     // ✅ IMPORTANTISSIMO: in Rapido la chiave deve includere la sessione
-    const effSub = inventoryMode === "rapid" ? rapidSessionId || "null" : subcategoryId || "null";
+    const effSub = `${subcategoryId || "null"}:${rapidSessionId || "__LEGACY__"}`;
 
     const key = `prefill:${pvId}:${effCat}:${effSub}:${inventoryDate}`;
     if (lastPrefillKeyRef.current === key) return;
@@ -1960,8 +1895,10 @@ useEffect(() => {
   }, [pvId, categoryId, subcategoryId, rapidSessionId, inventoryDate, items.length, inventoryMode]);
 
   function resetAfterClose() {
+    clearDraft(); // elimina la bozza della sessione appena conclusa
     setOperatore("");
     setCategoryNote("");
+    setDeletedItemIds([]);
     setSearch("");
     setScannedIds([]);
     setShowAllScanned(false);
@@ -2010,7 +1947,12 @@ useEffect(() => {
     reopenActionModeRef.current = "edit";
     setReopenActionMode("edit");
 
-    clearDraft();
+    reopenModeRef.current = false;
+    rapidSessionFromUrlRef.current = false;
+    didHydrateDraftRef.current = false;
+    if (typeof window !== "undefined" && window.location.search) {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
   }
 
   async function save(mode: "close" | "continue") {
@@ -2027,9 +1969,10 @@ useEffect(() => {
     setError(null);
 
     try {
-      const deletedSet = new Set(deletedItemIds);
+      const allowedIds = new Set(searchableItems.map((it) => it.id));
+      const deletedSet = new Set(deletedItemIds.filter((id) => allowedIds.has(id)));
 
-      const rows = items
+      const rows = searchableItems
         .map((it) => {
           const itemId = String(it.id || "").trim();
 
@@ -2069,8 +2012,8 @@ useEffect(() => {
 
       const basePayload = {
         pv_id: pvId,
-        category_id: inventoryMode === "rapid" ? null : categoryId,
-        subcategory_id: inventoryMode === "rapid" ? null : subcategoryId || null,
+        category_id: categoryId || null,
+        subcategory_id: subcategoryId || null,
         inventory_date: dateToUse,
         operatore: operatore.trim(),
 
@@ -2327,7 +2270,11 @@ useEffect(() => {
       <div className="rounded-2xl border bg-white p-4 grid grid-cols-1 md:grid-cols-4 gap-3">
         <div>
           <label className="block text-sm font-medium mb-2">Punto Vendita</label>
-          <select className="w-full rounded-xl border p-3 bg-white" value={pvId} onChange={(e) => setPvId(e.target.value)} disabled={loading}>
+          <select className="w-full rounded-xl border p-3 bg-white" value={pvId} onChange={(e) => {
+            if ((scannedIds.length > 0 || items.some((it) => isActiveFromState(it))) &&
+                !window.confirm("Cambiare PV cancella la bozza non salvata. Vuoi continuare?")) return;
+            setPvId(e.target.value);
+          }} disabled={loading || saving || reopenModeRef.current}>
             {pvs.map((pv) => (
               <option key={pv.id} value={pv.id}>
                 {pv.code} — {pv.name}
@@ -2342,19 +2289,11 @@ useEffect(() => {
             className="w-full rounded-xl border p-3 bg-white"
             value={categoryId}
             onChange={(e) => {
-              if (inventoryMode === "rapid") {
-                forceRapidCategoryNull();
-                return;
-              }
-              const next = e.target.value;
-              setCategoryId(next);
-              setSubcategoryId("");
-              setMsg(null);
-              setError(null);
+              changeInventoryCategory(e.target.value);
             }}
-            disabled={loading || inventoryMode === "rapid"}
+            disabled={loading || saving || reopenModeRef.current}
           >
-            <option value="">{inventoryMode === "rapid" ? "— Nessuna (Tutte) —" : "— Seleziona —"}</option>
+            <option value="">— Seleziona categoria —</option>
             {categories.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name}
@@ -2369,15 +2308,9 @@ useEffect(() => {
             className="w-full rounded-xl border p-3 bg-white"
             value={subcategoryId}
             onChange={(e) => {
-              if (inventoryMode === "rapid") {
-                forceRapidCategoryNull();
-                return;
-              }
-              setSubcategoryId(e.target.value);
-              setMsg(null);
-              setError(null);
+              changeInventoryCategory(categoryId, e.target.value);
             }}
-            disabled={loading || inventoryMode === "rapid" || subcategories.length === 0}
+            disabled={loading || saving || reopenModeRef.current || !categoryId || subcategories.length === 0}
           >
             <option value="">— Nessuna —</option>
             {subcategories.map((s) => (
@@ -2417,16 +2350,16 @@ useEffect(() => {
           <p className="text-xs text-gray-500 mt-1">Obbligatorio per salvare lo storico e generare l’Excel.</p>
 
           <div className="mt-2 text-xs text-gray-600">
-            Nome categoria (nota):{" "}
+            Nome inventario (nota):{" "}
             <b className={categoryNote.trim() ? "" : "text-gray-400"}>{categoryNote.trim() ? categoryNote.trim() : "—"}</b>
           </div>
         </div>
 
         <div>
-          <label className="block text-xs font-medium text-gray-700">Nome categoria (nota)</label>
+          <label className="block text-xs font-medium text-gray-700">Nome inventario (nota)</label>
           <input
             className="mt-1 w-full rounded-xl border px-3 py-2 text-sm"
-            placeholder="Es: Tabacchi / Bar / Banco frigo..."
+            placeholder="Es: Conteggio mattino / Tabacchi / Banco frigo..."
             value={categoryNote}
             onChange={(e) => setCategoryNote(e.target.value)}
           />
@@ -2438,7 +2371,7 @@ useEffect(() => {
         <div className="text-sm text-gray-600">
           {items.length ? (
             <>
-              Articoli caricati: <b>{items.length}</b>
+              Articoli disponibili: <b>{searchableItems.length}</b>
               {prefillLoading && <span className="ml-2 text-xs text-gray-500">(Prefill inventario…)</span>}
             </>
           ) : (
@@ -2481,7 +2414,6 @@ useEffect(() => {
 
                 // importantissimo: evita che il prefill/draft “rientri” subito
                 lastPrefillKeyRef.current = "";
-                setRapidSessionId(newRapidSessionId());
                 setMsg("Bozza pulita. Riparti da zero.");
                 setError(null);
 
