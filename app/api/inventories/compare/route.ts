@@ -75,12 +75,20 @@ export async function POST(req: Request) {
   }
 
   const file = form.get("file");
-  const inventory_header_id = normUuidParam(form.get("inventory_header_id"));
+  const requestedHeaderId = normNullParam(form.get("inventory_header_id"));
+  const inventory_header_id = normUuidParam(requestedHeaderId);
   const pv_id = String(form.get("pv_id") ?? "").trim();
 
   const category_id = normNullParam(form.get("category_id"));
   const subcategory_id = normNullParam(form.get("subcategory_id"));
   const inventory_date = String(form.get("inventory_date") ?? "").trim();
+
+  if (!inventory_header_id) {
+    return NextResponse.json(
+      { ok: false, error: requestedHeaderId ? "inventory_header_id non valido" : "inventory_header_id obbligatorio per evitare confronti tra sessioni diverse" },
+      { status: 400 }
+    );
+  }
 
   if (!(file instanceof File)) {
     return NextResponse.json(
@@ -117,22 +125,34 @@ export async function POST(req: Request) {
     }
     throw error;
   }
-  // Se viene indicato un header, deve appartenere al PV e alla data richiesti.
-  if (inventory_header_id) {
-    const { data: requestedHeader, error: requestedHeaderError } = await supabaseAdmin
-      .from("inventories_headers")
-      .select("id, pv_id, inventory_date")
-      .eq("id", inventory_header_id)
-      .maybeSingle();
-    if (requestedHeaderError) {
-      return NextResponse.json({ ok: false, error: requestedHeaderError.message }, { status: 500 });
-    }
-    if (!requestedHeader || String(requestedHeader.pv_id) !== pv_id || String(requestedHeader.inventory_date) !== inventory_date) {
-      return NextResponse.json({ ok: false, error: "Inventario non trovato per il PV e la data selezionati" }, { status: 404 });
-    }
+  // L'header richiesto è l'unica fonte autorevole per scegliere la sessione.
+  const { data: currentHeader, error: currentHeaderError } = await supabaseAdmin
+    .from("inventories_headers")
+    .select("id, pv_id, inventory_date, operatore, category_id, subcategory_id, rapid_session_id, label")
+    .eq("id", inventory_header_id)
+    .maybeSingle();
+
+  if (currentHeaderError) {
+    return NextResponse.json({ ok: false, error: currentHeaderError.message }, { status: 500 });
+  }
+  if (!currentHeader || String(currentHeader.pv_id) !== pv_id || String(currentHeader.inventory_date) !== inventory_date) {
+    return NextResponse.json({ ok: false, error: "Inventario non trovato per il PV e la data selezionati" }, { status: 404 });
+  }
+  if ((currentHeader.category_id ?? null) !== category_id ||
+      (currentHeader.subcategory_id ?? null) !== subcategory_id) {
+    return NextResponse.json(
+      { ok: false, error: "Categoria o sottocategoria non corrispondente all'inventario selezionato. Aggiorna la pagina." },
+      { status: 409 }
+    );
+  }
+  const requestedRapidSessionId = normNullParam(form.get("rapid_session_id"));
+  if (requestedRapidSessionId && requestedRapidSessionId !== currentHeader.rapid_session_id) {
+    return NextResponse.json({ ok: false, error: "Sessione Rapida non corrispondente all'inventario" }, { status: 409 });
   }
 
-  const isRapid = category_id === null;
+  // Le sessioni Rapide possono avere una categoria: non usare category_id === null.
+  // Il caso categoria NULL, sessione NULL resta supportato come inventario storico.
+  const isRapid = !!currentHeader.rapid_session_id || currentHeader.category_id === null;
 
   let gestionaleMap: Map<string, number>;
   let gestionaleDescMap: Map<string, string>;
@@ -161,7 +181,7 @@ export async function POST(req: Request) {
 
   let categoryName = "Tutte";
 
-  if (!isRapid && category_id) {
+  if (category_id) {
     const catRes = await supabaseAdmin
       .from("categories")
       .select("id, name")
@@ -193,50 +213,6 @@ export async function POST(req: Request) {
 
   const pvLabel = pvRes.data ? `${pvRes.data.code} — ${pvRes.data.name}` : pv_id;
 
-  let currentHeader: any = null;
-
-  if (inventory_header_id !== null) {
-    const { data: headerById, error: headerByIdErr } = await supabaseAdmin
-      .from("inventories_headers")
-      .select("id, operatore, category_id, subcategory_id, rapid_session_id, label")
-      .eq("id", inventory_header_id)
-      .maybeSingle();
-
-    if (headerByIdErr) {
-      return NextResponse.json({ ok: false, error: headerByIdErr.message }, { status: 500 });
-    }
-
-    currentHeader = headerById ?? null;
-  }
-
-  if (!currentHeader) {
-    let hq = supabaseAdmin
-      .from("inventories_headers")
-      .select("id, operatore, category_id, subcategory_id, rapid_session_id, label")
-      .eq("pv_id", pv_id)
-      .eq("inventory_date", inventory_date);
-
-    if (!isRapid && category_id) hq = hq.eq("category_id", category_id);
-    else hq = hq.is("category_id", null);
-
-    if (!isRapid) {
-      if (subcategory_id) hq = hq.eq("subcategory_id", subcategory_id);
-      else hq = hq.is("subcategory_id", null);
-
-      hq = hq.is("rapid_session_id", null);
-    }
-
-    const { data: headers, error: headerErr } = await hq
-      .order("updated_at", { ascending: false })
-      .limit(1);
-
-    if (headerErr) {
-      return NextResponse.json({ ok: false, error: headerErr.message }, { status: 500 });
-    }
-
-    currentHeader = (headers?.[0] as any) ?? null;
-  }
-
   const operatore = String(currentHeader?.operatore ?? "").trim() || "—";
 
   const currentHeaderCategoryId = (currentHeader?.category_id ?? null) as string | null;
@@ -244,7 +220,7 @@ export async function POST(req: Request) {
   const currentHeaderRapidSessionId = (currentHeader?.rapid_session_id ?? null) as string | null;
   const currentHeaderLabel = String(currentHeader?.label ?? "").trim();
 
-  if (isRapid && currentHeaderLabel) {
+  if (isRapid && !currentHeaderCategoryId && currentHeaderLabel) {
     categoryName = currentHeaderLabel;
   }
 
@@ -272,26 +248,22 @@ export async function POST(req: Request) {
     .eq("pv_id", pv_id)
     .eq("inventory_date", inventory_date);
 
-  if (isRapid) {
-    q = q.is("category_id", null);
-
-    if (currentHeaderRapidSessionId) {
-      q = q.or(`rapid_session_id.eq.${currentHeaderRapidSessionId},rapid_session_id.is.null`);
-    } else {
-      q = q.is("rapid_session_id", null);
-    }
-
-    // Importante: in rapido NON filtro subcategory_id.
+  // Separa SEMPRE le sessioni: nessuna inclusione di righe rapid_session_id IS NULL
+  // quando l'header ha un rapid_session_id.
+  if (currentHeaderRapidSessionId) {
+    q = q.eq("rapid_session_id", currentHeaderRapidSessionId);
   } else {
-    const effectiveCategoryId = currentHeaderCategoryId ?? category_id;
-    const effectiveSubcategoryId = currentHeaderSubcategoryId ?? subcategory_id;
-
-    if (effectiveCategoryId) q = q.eq("category_id", effectiveCategoryId);
-
-    if (effectiveSubcategoryId) q = q.eq("subcategory_id", effectiveSubcategoryId);
-    else q = q.is("subcategory_id", null);
-
     q = q.is("rapid_session_id", null);
+  }
+
+  if (currentHeaderCategoryId) q = q.eq("category_id", currentHeaderCategoryId);
+  else q = q.is("category_id", null);
+
+  // Come nella versione originale, il Rapido puo comprendere sottocategorie diverse.
+  // La sua identita e garantita dal rapid_session_id, non dalla sottocategoria.
+  if (!isRapid) {
+    if (currentHeaderSubcategoryId) q = q.eq("subcategory_id", currentHeaderSubcategoryId);
+    else q = q.is("subcategory_id", null);
   }
 
   const { data: invRows, error: invErr } = await q;

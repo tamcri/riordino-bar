@@ -171,43 +171,34 @@ function appendCategoryFd(fd: FormData, category_id: string | null) {
   }
 }
 
+// Il Rapido si identifica dalla sessione, NON dalla categoria.
+// Manteniamo il caso storico con categoria NULL e sessione NULL.
+function isRapidInventory(g: InventoryGroup) {
+  return isUuid(g.rapid_session_id) || g.category_id === null;
+}
+
 function buildRowsParamsFromGroup(g: InventoryGroup) {
   const p = new URLSearchParams();
   p.set("pv_id", g.pv_id);
   p.set("inventory_date", g.inventory_date);
 
-  const isRapid = g.category_id === null;
+  // Categoria e sottocategoria sono metadati validi anche in Rapido.
+  setCategoryParam(p, g.category_id);
+  if (g.subcategory_id) setParam(p, "subcategory_id", g.subcategory_id);
 
-  if (isRapid) {
-    p.set("category_id", "null");
-
-    const rs = normStr(g.rapid_session_id);
-    if (rs) p.set("rapid_session_id", rs);
-  } else {
-    setCategoryParam(p, g.category_id);
-    if (g.subcategory_id) setParam(p, "subcategory_id", g.subcategory_id);
-  }
+  // La lettura delle righe deve riferirsi SOLO alla sessione richiesta.
+  const rs = normStr(g.rapid_session_id);
+  if (isUuid(rs)) p.set("rapid_session_id", rs);
 
   return p;
 }
 
 function buildReopenUrl(g: InventoryGroup, role: string | null, reopenMode: "edit" | "recount" = "edit") {
-  const p = new URLSearchParams();
-  p.set("pv_id", g.pv_id);
-  p.set("inventory_date", g.inventory_date);
+  const p = buildRowsParamsFromGroup(g);
 
-  const isRapid = g.category_id === null;
-
-  if (isRapid) {
-    p.set("category_id", "null");
+  if (isRapidInventory(g)) {
     p.set("rapid", "1");
     p.set("mode", "rapid");
-
-    const rs = normStr(g.rapid_session_id);
-    if (rs) p.set("rapid_session_id", rs);
-  } else {
-    setCategoryParam(p, g.category_id);
-    if (g.subcategory_id) setParam(p, "subcategory_id", g.subcategory_id);
   }
 
   const op = normStr(g.operatore);
@@ -465,6 +456,7 @@ export default function InventoryHistoryClient() {
       setCategoryParam(params, g.category_id);
       params.set("inventory_date", g.inventory_date);
       if (g.subcategory_id) params.set("subcategory_id", g.subcategory_id);
+      if (isUuid(g.rapid_session_id)) params.set("rapid_session_id", g.rapid_session_id!);
     }
 
     window.location.href = `/api/inventories/excel?${params.toString()}`;
@@ -532,11 +524,12 @@ export default function InventoryHistoryClient() {
       const fd = new FormData();
       fd.append("file", compareFile);
 
-      // ✅ aggiungi header_id se disponibile
+      // Un confronto deve sempre appartenere a un inventario preciso.
       const headerId = getInventoryHeaderId(compareTarget);
-      if (headerId) {
-        fd.append("inventory_header_id", headerId);
+      if (!headerId) {
+        throw new Error("ID inventario mancante. Aggiorna la pagina e riprova: il confronto non può selezionare un'altra sessione.");
       }
+      fd.append("inventory_header_id", headerId);
 
       // ✅ questi DEVONO SEMPRE esserci
       // Alcune versioni della list API possono restituire pv_id come codice PV.
@@ -555,6 +548,9 @@ export default function InventoryHistoryClient() {
 
       if (compareTarget.subcategory_id) {
         fd.append("subcategory_id", compareTarget.subcategory_id);
+      }
+      if (isUuid(compareTarget.rapid_session_id)) {
+        fd.append("rapid_session_id", compareTarget.rapid_session_id!);
       }
 
       const res = await fetch("/api/inventories/compare", { method: "POST", body: fd });
@@ -1086,7 +1082,7 @@ export default function InventoryHistoryClient() {
 
               const canReopen = canReopenBase && canReopenOwner;
 
-              const isRapid = g.category_id === null;
+              const isRapid = isRapidInventory(g);
               const rs = normStr(g.rapid_session_id);
 
               return (
