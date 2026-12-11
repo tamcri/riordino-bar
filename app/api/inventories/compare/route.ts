@@ -45,6 +45,123 @@ function normCode(v: any) {
   return firstToken.trim().toUpperCase().replace(/\s+/g, "");
 }
 
+// Storico append-only: ogni comparazione registra il file gestionale e il risultato.
+// Se una scrittura fallisce, elimina solo i record creati in questo tentativo.
+async function saveCompareHistory(args: {
+  pvId: string;
+  headerId: string;
+  categoryId: string | null;
+  subcategoryId: string | null;
+  inventoryDate: string;
+  username: string;
+  filename: string;
+  gestionaleMap: Map<string, number>;
+  gestionaleDescMap: Map<string, string>;
+  compareLines: ReturnType<typeof buildCompareLines>;
+  itemIdByCode: Map<string, string>;
+  complete: boolean;
+}) {
+  let uploadId: string | null = null;
+  let checkId: string | null = null;
+
+  // Limita la dimensione delle singole richieste a Supabase.
+  const insertInBatches = async (table: string, rows: Record<string, unknown>[]) => {
+    for (let i = 0; i < rows.length; i += 250) {
+      const { error } = await supabaseAdmin.from(table).insert(rows.slice(i, i + 250));
+      if (error) throw new Error(`${table}: ${error.message}`);
+    }
+  };
+
+  try {
+    const managementRows = Array.from(args.gestionaleMap.entries())
+      .filter(([code]) => !!normCode(code))
+      .map(([code, qty], i) => ({
+        row_number: i + 1,
+        item_id: args.itemIdByCode.get(normCode(code)) ?? null,
+        item_code: normCode(code),
+        description: args.gestionaleDescMap.get(code) ?? args.gestionaleDescMap.get(normCode(code)) ?? null,
+        qty_gestionale: qty,
+        raw_data: { source: "compara" },
+      }));
+
+    const { data: upload, error: uploadError } = await supabaseAdmin
+      .from("stock_history_uploads")
+      .insert({
+        pv_id: args.pvId,
+        inventory_header_id: args.headerId,
+        category_id: args.categoryId,
+        subcategory_id: args.subcategoryId,
+        reference_date: args.inventoryDate,
+        uploaded_by_username: args.username,
+        source_type: "compara",
+        original_filename: args.filename,
+        row_count: managementRows.length,
+      })
+      .select("id")
+      .single();
+    if (uploadError || !upload?.id) throw new Error(`stock_history_uploads: ${uploadError?.message ?? "ID mancante"}`);
+    uploadId = String(upload.id);
+
+    await insertInBatches("stock_history_upload_rows", managementRows.map(row => ({
+      ...row,
+      upload_id: uploadId,
+    })));
+
+    const { data: check, error: checkError } = await supabaseAdmin
+      .from("stock_history_checks")
+      .insert({
+        pv_id: args.pvId,
+        inventory_header_id: args.headerId,
+        upload_id: uploadId,
+        category_id: args.categoryId,
+        subcategory_id: args.subcategoryId,
+        inventory_date: args.inventoryDate,
+        checked_by_username: args.username,
+        check_type: "initial",
+        // "complete" solo se il confronto include entrambe le fonti.
+        scope_type: args.complete ? "complete" : "partial",
+      })
+      .select("id")
+      .single();
+    if (checkError || !check?.id) throw new Error(`stock_history_checks: ${checkError?.message ?? "ID mancante"}`);
+    checkId = String(check.id);
+
+    await insertInBatches("stock_history_check_rows", args.compareLines.map((line, i) => {
+      const wasCounted = line.foundInInventory;
+      const price = line.prezzoVenditaEur;
+      const validPrice = price !== null && price !== undefined && Number.isFinite(Number(price));
+      return {
+        check_id: checkId,
+        row_number: i + 1,
+        item_id: args.itemIdByCode.get(normCode(line.code)) ?? null,
+        item_code: normCode(line.code),
+        description: line.description || null,
+        um: line.volumeMlPerUnit ? "ML" : "PZ",
+        prezzo_vendita_eur: validPrice ? Number(price) : null,
+        was_counted: wasCounted,
+        // Un articolo assente dal conteggio non ha quantita inventariata = 0:
+        // la quantita e NULL per distinguere assente da contato a zero.
+        qty_inventory: wasCounted ? line.qtyInventory : null,
+        qty_gestionale: line.foundInGestionale ? line.qtyGestionale : null,
+        carico_non_registrato: 0,
+        difference_qty: line.diff,
+        difference_value_eur: validPrice ? line.diff * Number(price) : null,
+      };
+    }));
+  } catch (error) {
+    // Cleanup best-effort: non tocca i caricamenti e i confronti precedenti.
+    if (checkId) {
+      await supabaseAdmin.from("stock_history_check_rows").delete().eq("check_id", checkId);
+      await supabaseAdmin.from("stock_history_checks").delete().eq("id", checkId);
+    }
+    if (uploadId) {
+      await supabaseAdmin.from("stock_history_upload_rows").delete().eq("upload_id", uploadId);
+      await supabaseAdmin.from("stock_history_uploads").delete().eq("id", uploadId);
+    }
+    throw error;
+  }
+}
+
 export async function POST(req: Request) {
   const session = parseSessionValue(cookies().get(COOKIE_NAME)?.value ?? null);
 
@@ -287,17 +404,19 @@ export async function POST(req: Request) {
 
   const { data: allItems, error: allItemsErr } = await supabaseAdmin
     .from("items")
-    .select("code, prezzo_vendita_eur");
+    .select("id, code, prezzo_vendita_eur");
 
   if (allItemsErr) {
     return NextResponse.json({ ok: false, error: allItemsErr.message }, { status: 500 });
   }
 
   const priceMap = new Map<string, number>();
+  const itemIdByCode = new Map<string, string>();
 
   for (const item of allItems ?? []) {
     const code = normCode((item as any)?.code);
     if (!code) continue;
+    if ((item as any)?.id) itemIdByCode.set(code, String((item as any).id));
 
     const prezzo = (item as any)?.prezzo_vendita_eur;
     if (prezzo === null || prezzo === undefined || prezzo === "") continue;
@@ -357,6 +476,31 @@ export async function POST(req: Request) {
     },
     compareLines
   );
+
+  // Salva entrambi i lati della comparazione prima di restituire l'Excel.
+  // In caso di errore mostriamo un errore, evitando falsi successi dello storico.
+  try {
+    await saveCompareHistory({
+      pvId: pv_id,
+      headerId: inventory_header_id,
+      categoryId: currentHeaderCategoryId,
+      subcategoryId: currentHeaderSubcategoryId,
+      inventoryDate: inventory_date,
+      username: String(session.username ?? ""),
+      filename: file.name,
+      gestionaleMap,
+      gestionaleDescMap,
+      compareLines,
+      itemIdByCode,
+      complete: isFullCompareCategory,
+    });
+  } catch (e: any) {
+    console.error("[inventories/compare] storico non salvato", e);
+    return NextResponse.json(
+      { ok: false, error: `Comparazione calcolata ma storico non salvato: ${e?.message ?? "errore sconosciuto"}` },
+      { status: 500 }
+    );
+  }
 
   const filename = `confronto_inventario_${pvRes.data?.code ?? "PV"}_${inventory_date}.xlsx`;
   const bytes = new Uint8Array(xlsx);
