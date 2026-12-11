@@ -618,10 +618,13 @@ useEffect(() => {
     }
   }, [inventoryMode]);
 
+  // Gli inventari Rapidi storici possono non avere una categoria assegnata.
+  // La sessione (UUID), non la categoria, identifica l'inventario da salvare.
   const canSave = useMemo(() => {
-    return !!operatore.trim() && !!categoryNote.trim() && !!pvId && !!categoryId &&
+    const categoryValid = inventoryMode === "rapid" || !!categoryId;
+    return !!operatore.trim() && !!categoryNote.trim() && !!pvId && categoryValid &&
       (scannedIds.length > 0 || deletedItemIds.length > 0) && isUuid(rapidSessionId);
-  }, [operatore, categoryNote, pvId, categoryId, scannedIds.length, deletedItemIds.length, rapidSessionId]);
+  }, [operatore, categoryNote, pvId, categoryId, inventoryMode, scannedIds.length, deletedItemIds.length, rapidSessionId]);
 
   const draftKey = useMemo(() => {
     if (inventoryMode === "rapid") {
@@ -2380,6 +2383,11 @@ useEffect(() => {
         </div>
 
         <div className="flex flex-col md:flex-row md:items-center gap-2 w-full md:w-auto">
+          {reopenModeRef.current && !isUuid(rapidSessionId) && (
+            <p className="text-xs text-amber-800 max-w-sm" role="alert">
+              Questo inventario storico non ha un ID sessione Rapida valido: il salvataggio e' bloccato per evitare di creare un inventario diverso. Non usare Nuovo / Pulisci; occorre recuperare la sessione originale.
+            </p>
+          )}
           <div className="grid grid-cols-3 gap-2 w-full md:w-auto">
             <button
               className="rounded-xl border px-4 py-2 text-sm hover:bg-gray-50 disabled:opacity-60 w-full"
