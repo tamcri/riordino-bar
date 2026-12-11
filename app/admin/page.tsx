@@ -391,6 +391,10 @@ export default function AdminPage() {
                 Storico Inventari
               </Link>
 
+              <Link className="rounded-xl border p-3 hover:bg-gray-50" href="/admin/storico-giacenze">
+                Storico Giacenze
+              </Link>
+
               <Link className="rounded-xl border p-3 hover:bg-gray-50" href="/admin/deposits">
                 Depositi (Magazzini)
               </Link>
