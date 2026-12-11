@@ -59,7 +59,6 @@ async function saveCompareHistory(args: {
   gestionaleDescMap: Map<string, string>;
   compareLines: ReturnType<typeof buildCompareLines>;
   itemIdByCode: Map<string, string>;
-  complete: boolean;
 }) {
   let uploadId: string | null = null;
   let checkId: string | null = null;
@@ -107,6 +106,22 @@ async function saveCompareHistory(args: {
       upload_id: uploadId,
     })));
 
+    // Non dedurre la completezza dalla categoria (es. Tabacchi):
+    // un file gestionale puo contenere articoli non fisicamente contati.
+    // Senza una dichiarazione esplicita di conteggio completo, classifichiamo
+    // il confronto come parziale quando manca almeno un articolo gestionale.
+    const countedCodes = new Set(
+      args.compareLines
+        .filter((line) => line.foundInInventory)
+        .map((line) => normCode(line.code))
+        .filter(Boolean)
+    );
+    const managementCodes = new Set(managementRows.map((row) => row.item_code));
+    const hasMissingManagementCount = Array.from(managementCodes).some(
+      (code) => !countedCodes.has(code)
+    );
+    const isComplete = countedCodes.size > 0 && !hasMissingManagementCount;
+
     const { data: check, error: checkError } = await supabaseAdmin
       .from("stock_history_checks")
       .insert({
@@ -118,8 +133,9 @@ async function saveCompareHistory(args: {
         inventory_date: args.inventoryDate,
         checked_by_username: args.username,
         check_type: "initial",
-        // "complete" solo se il confronto include entrambe le fonti.
-        scope_type: args.complete ? "complete" : "partial",
+        // Un inventario e completo solo quando tutti gli articoli del file
+        // gestionale risultano effettivamente contati.
+        scope_type: isComplete ? "complete" : "partial",
       })
       .select("id")
       .single();
@@ -144,8 +160,10 @@ async function saveCompareHistory(args: {
         qty_inventory: wasCounted ? line.qtyInventory : null,
         qty_gestionale: line.foundInGestionale ? line.qtyGestionale : null,
         carico_non_registrato: 0,
-        difference_qty: line.diff,
-        difference_value_eur: validPrice ? line.diff * Number(price) : null,
+        // Non attribuire ammanchi agli articoli non contati.
+        // Le loro giacenze gestionali restano consultabili nello storico.
+        difference_qty: wasCounted ? line.diff : null,
+        difference_value_eur: wasCounted && validPrice ? line.diff * Number(price) : null,
       };
     }));
   } catch (error) {
@@ -492,7 +510,6 @@ export async function POST(req: Request) {
       gestionaleDescMap,
       compareLines,
       itemIdByCode,
-      complete: isFullCompareCategory,
     });
   } catch (e: any) {
     console.error("[inventories/compare] storico non salvato", e);
