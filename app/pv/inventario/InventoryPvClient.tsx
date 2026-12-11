@@ -1827,7 +1827,20 @@ return computed > 0 || total > 0;
       return next;
     });
 
+    // Elimina la bozza della sessione appena conclusa, non quella nuova.
     clearDraft();
+
+    // Ogni inventario concluso (anche tramite import Excel) deve avere una
+    // sessione diversa. Salviamo PRIMA nello storage: l'effect che sincronizza
+    // rapidSessionId non deve ripristinare per errore la sessione precedente.
+    const nextSessionId = newRapidSessionId();
+    if (pvId && isIsoDate(inventoryDate)) {
+      writeRapidSessionToStorage(pvId, inventoryDate, nextSessionId);
+    }
+    rapidSessionFromUrlRef.current = false;
+    reopenModeRef.current = false;
+    lastPrefillKeyRef.current = "";
+    setRapidSessionId(nextSessionId);
   }
 
 
