@@ -205,6 +205,94 @@ async function invalidateProgressiviSnapshots(headerId: string) {
   return reportHeaderIds.length;
 }
 
+// Storico append-only: una verifica per ogni salvataggio in modalita riconta.
+// La giacenza gestionale non viene dedotta: senza un nuovo confronto, resta NULL.
+// Il conteggio prima/dopo viene salvato in colonne separate, senza interpretarlo
+// come differenza tra fisico e gestionale.
+type RecountHistoryRow = {
+  item_id: string;
+  item_code: string;
+  um: string | null;
+  old_qty: number;
+  old_qty_gr: number;
+  old_qty_ml: number;
+  new_qty: number;
+  new_qty_gr: number;
+  new_qty_ml: number;
+  qty_inventory: number;
+};
+
+async function saveRecountHistory(args: {
+  pvId: string;
+  headerId: string;
+  categoryId: string | null;
+  subcategoryId: string | null;
+  inventoryDate: string;
+  username: string;
+  rows: RecountHistoryRow[];
+}): Promise<string | null> {
+  if (args.rows.length === 0) return null;
+  const { data: check, error: checkError } = await supabaseAdmin
+    .from("stock_history_checks")
+    .insert({
+      pv_id: args.pvId,
+      inventory_header_id: args.headerId,
+      category_id: args.categoryId,
+      subcategory_id: args.subcategoryId,
+      inventory_date: args.inventoryDate,
+      checked_by_username: args.username,
+      check_type: "recount",
+      scope_type: "partial",
+      upload_id: null,
+    })
+    .select("id")
+    .single();
+
+  if (checkError || !check?.id) {
+    throw new Error(`Creazione storico riconta: ${checkError?.message ?? "ID mancante"}`);
+  }
+  const checkId = String(check.id);
+  try {
+    const historyRows = args.rows.map((r, i) => ({
+      check_id: checkId,
+      row_number: i + 1,
+      item_id: r.item_id,
+      item_code: r.item_code,
+      um: r.um,
+      was_counted: true,
+      qty_inventory: r.qty_inventory,
+      qty_gestionale: null,
+      difference_qty: null,
+      difference_value_eur: null,
+      old_qty: r.old_qty,
+      old_qty_gr: r.old_qty_gr,
+      old_qty_ml: r.old_qty_ml,
+      new_qty: r.new_qty,
+      new_qty_gr: r.new_qty_gr,
+      new_qty_ml: r.new_qty_ml,
+    }));
+    for (let i = 0; i < historyRows.length; i += 250) {
+      const { error } = await supabaseAdmin
+        .from("stock_history_check_rows")
+        .insert(historyRows.slice(i, i + 250));
+      if (error) throw new Error(`Righe storico riconta: ${error.message}`);
+    }
+  } catch (error) {
+    // Non cancellare mai eventi storici precedenti.
+    const { error: rowsCleanupError } = await supabaseAdmin
+      .from("stock_history_check_rows")
+      .delete()
+      .eq("check_id", checkId);
+    if (!rowsCleanupError) {
+      await supabaseAdmin.from("stock_history_checks").delete().eq("id", checkId);
+    } else {
+      console.error("[inventories/save] cleanup storico riconta fallito", rowsCleanupError);
+    }
+    throw error;
+  }
+  return checkId;
+}
+
 export async function POST(req: Request) {
   const session = parseSessionValue(cookies().get(COOKIE_NAME)?.value ?? null);
 
@@ -802,6 +890,7 @@ export async function POST(req: Request) {
         (Number(r.qty_gr) || 0) > 0
     );
 
+  let recountHistoryRows: RecountHistoryRow[] = [];
   let recountEventsPayload: any[] = [];
   let recountEventsUpsertPayload: any[] = [];
 
@@ -850,6 +939,35 @@ export async function POST(req: Request) {
     }
 
     if (recountMode) {
+      // Fotografia di TUTTI gli articoli effettivamente ricontati, anche
+      // quelli rimasti invariati: una riconta a zero e una verifica valida.
+      recountHistoryRows = incomingPreparedRows.map((r: any) => {
+        const itemId = String(r?.item_id ?? "").trim();
+        const meta = metaByItemId.get(itemId);
+        const oldRow = existingByItemId.get(itemId);
+        const newRow: NormalizedInventoryRow = {
+          item_id: itemId,
+          qty: Number(r?.qty ?? 0),
+          qty_gr: Number(r?.qty_gr ?? 0),
+          qty_ml: Number(r?.qty_ml ?? 0),
+          um: meta?.um ?? null,
+          peso_kg: meta?.peso_kg ?? null,
+          volume_ml_per_unit: meta?.volume_ml_per_unit ?? null,
+        };
+        return {
+          item_id: itemId,
+          item_code: codeByItemId.get(itemId) || itemId,
+          um: meta?.um ?? null,
+          old_qty: Number(oldRow?.qty ?? 0),
+          old_qty_gr: Number(oldRow?.qty_gr ?? 0),
+          old_qty_ml: Number(oldRow?.qty_ml ?? 0),
+          new_qty: newRow.qty,
+          new_qty_gr: newRow.qty_gr,
+          new_qty_ml: newRow.qty_ml,
+          qty_inventory: computeEffectiveInventoryValue(newRow),
+        };
+      });
+
       recountEventsPayload = incomingPreparedRows
         .map((r: any) => {
           const itemId = String(r?.item_id ?? "").trim();
@@ -1021,6 +1139,25 @@ export async function POST(req: Request) {
       );
     }
 
+    let recountHistoryId: string | null = null;
+    let recountHistoryWarning: string | null = null;
+    if (alreadyExists && recountMode && recountHistoryRows.length > 0) {
+      try {
+        recountHistoryId = await saveRecountHistory({
+          pvId: pv_id,
+          headerId: existingId,
+          categoryId: category_id,
+          subcategoryId: subcategory_id,
+          inventoryDate: dateOrNull,
+          username: session.username,
+          rows: recountHistoryRows,
+        });
+      } catch (e: any) {
+        console.error("[inventories/save] storico riconta fallito", e);
+        recountHistoryWarning = `Inventario salvato, ma storico riconta non registrato: ${e?.message || "errore"}`;
+      }
+    }
+
     return NextResponse.json({
       ok: true,
       saved: 0,
@@ -1031,6 +1168,8 @@ export async function POST(req: Request) {
       partial_merge: alreadyExists,
       recount_mode: recountMode,
       recount_events_saved: recountMode ? recountEventsUpsertPayload.length : 0,
+      recount_history_id: recountHistoryId,
+      ...(recountHistoryWarning ? { warning: recountHistoryWarning } : {}),
       invalidated_progressivi_snapshots: invalidatedProgressiviSnapshots,
       label: label_norm,
       ...(orphanHeaderExists ? { recovered_orphan_header: true } : {}),
@@ -1073,6 +1212,27 @@ export async function POST(req: Request) {
 
   let deposit_sync: any = null;
   let warning: string | null = null;
+  let recountHistoryId: string | null = null;
+
+  // Solo dopo il salvataggio operativo: non registrare ricontate mai applicate.
+  // Un eventuale errore nello storico viene riportato come WARNING, non come
+  // fallimento dell'inventario gia salvato (che indurrebbe a ripeterlo).
+  if (alreadyExists && recountMode && recountHistoryRows.length > 0) {
+    try {
+      recountHistoryId = await saveRecountHistory({
+        pvId: pv_id,
+        headerId: existingId,
+        categoryId: category_id,
+        subcategoryId: subcategory_id,
+        inventoryDate: dateOrNull,
+        username: session.username,
+        rows: recountHistoryRows,
+      });
+    } catch (e: any) {
+      console.error("[inventories/save] storico riconta fallito", e);
+      warning = `Inventario salvato, ma storico riconta non registrato: ${e?.message || "errore"}`;
+    }
+  }
 
   try {
     deposit_sync = await syncPvStockFromInventory({
@@ -1087,9 +1247,10 @@ export async function POST(req: Request) {
     });
   } catch (e: any) {
     console.error("[inventories/save] PV-STOCK sync error:", e);
-    warning = `Inventario salvato, ma aggiornamento deposito PV-STOCK fallito: ${
+    const depositWarning = `Inventario salvato, ma aggiornamento deposito PV-STOCK fallito: ${
       e?.message || "errore"
     }`;
+    warning = warning ? `${warning} | ${depositWarning}` : depositWarning;
   }
 
   return NextResponse.json({
@@ -1102,6 +1263,7 @@ export async function POST(req: Request) {
     partial_merge: alreadyExists || undefined,
     recount_mode: recountMode,
     recount_events_saved: recountMode ? recountEventsUpsertPayload.length : 0,
+    recount_history_id: recountHistoryId,
     invalidated_progressivi_snapshots: invalidatedProgressiviSnapshots,
     label: label_norm,
     ...(orphanHeaderExists ? { recovered_orphan_header: true } : {}),
