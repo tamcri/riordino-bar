@@ -212,6 +212,7 @@ async function invalidateProgressiviSnapshots(headerId: string) {
 type RecountHistoryRow = {
   item_id: string;
   item_code: string;
+  description: string | null;
   um: string | null;
   old_qty: number;
   old_qty_gr: number;
@@ -258,6 +259,7 @@ async function saveRecountHistory(args: {
       row_number: i + 1,
       item_id: r.item_id,
       item_code: r.item_code,
+      description: r.description,
       um: r.um,
       was_counted: true,
       qty_inventory: r.qty_inventory,
@@ -336,6 +338,7 @@ async function isManualInitialInventory(categoryId: string | null, label: string
 type InitialHistoryRow = {
   item_id: string;
   item_code: string;
+  description: string | null;
   um: string | null;
   qty_inventory: number;
   new_qty: number;
@@ -392,6 +395,7 @@ async function saveInitialInventoryHistory(args: {
       row_number: i + 1,
       item_id: r.item_id,
       item_code: r.item_code,
+      description: r.description,
       um: r.um,
       was_counted: true,
       qty_inventory: r.qty_inventory,
@@ -815,6 +819,7 @@ export async function POST(req: Request) {
   const itemsMeta: {
     id: string;
     code: string;
+    description: string | null;
     volume_ml_per_unit: number | null;
     peso_kg: number | null;
     um: string | null;
@@ -823,7 +828,7 @@ export async function POST(req: Request) {
   if (validItemIds.length > 0) {
     const { data: itemsData, error: itemsErr } = await supabaseAdmin
       .from("items")
-      .select("id, code, volume_ml_per_unit, peso_kg, um")
+      .select("id, code, description, volume_ml_per_unit, peso_kg, um")
       .in("id", validItemIds);
 
     if (itemsErr) {
@@ -834,6 +839,7 @@ export async function POST(req: Request) {
     for (const it of itemsData || []) {
       const id = (it as any)?.id as string | undefined;
       const code = String((it as any)?.code ?? "").trim();
+      const description = String((it as any)?.description ?? "").trim() || null;
       const v = Number((it as any)?.volume_ml_per_unit ?? 0);
       const pk = Number(String((it as any)?.peso_kg ?? "0").replace(",", "."));
       const um = String((it as any)?.um ?? "").trim() || null;
@@ -844,6 +850,7 @@ export async function POST(req: Request) {
         itemsMeta.push({
           id,
           code,
+          description,
           volume_ml_per_unit: Number.isFinite(v) && v > 0 ? v : null,
           peso_kg: Number.isFinite(pk) && pk > 0 ? pk : null,
           um,
@@ -853,8 +860,10 @@ export async function POST(req: Request) {
   }
 
   const codeByItemId = new Map<string, string>();
+  const descriptionByItemId = new Map<string, string | null>();
   for (const item of itemsMeta) {
     codeByItemId.set(item.id, item.code || item.id);
+    descriptionByItemId.set(item.id, item.description);
   }
 
   const metaByItemId = new Map<
@@ -1099,6 +1108,7 @@ export async function POST(req: Request) {
         return {
           item_id: itemId,
           item_code: codeByItemId.get(itemId) || itemId,
+          description: descriptionByItemId.get(itemId) ?? null,
           um: meta?.um ?? null,
           old_qty: Number(oldRow?.qty ?? 0),
           old_qty_gr: Number(oldRow?.qty_gr ?? 0),
@@ -1383,6 +1393,7 @@ export async function POST(req: Request) {
           return {
             item_id: itemId,
             item_code: codeByItemId.get(itemId) || itemId,
+            description: descriptionByItemId.get(itemId) ?? null,
             um: normalized.um,
             qty_inventory: computeEffectiveInventoryValue(normalized),
             new_qty: normalized.qty,

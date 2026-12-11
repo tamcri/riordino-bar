@@ -24,7 +24,7 @@ const formatTime = (d: string) => d ? new Date(d).toLocaleString("it-IT") : "—
 const numeric = (v: any) => v == null || v === "" ? "—" : Number(v).toLocaleString("it-IT", { maximumFractionDigits: 3 });
 const typeLabel = (e: Event) => e.kind === "upload"
   ? e.type === "progressivi" ? "Caricamento Progressivi" : "Caricamento Compara"
-  : e.type === "recount" ? "Riconta" : e.type === "verification" ? "Verifica" : "Comparazione";
+  : e.type === "initial" ? "Inventario iniziale" : e.type === "recount" ? "Riconta" : e.type === "verification" ? "Verifica" : "Comparazione";
 
 export default function StoricoGiacenzeClient() {
   const [pvs, setPvs] = useState<Pv[]>([]);
