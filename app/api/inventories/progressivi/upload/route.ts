@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { COOKIE_NAME, parseSessionValue } from "@/lib/auth";
 import { supabaseAdmin } from "@/lib/supabaseAdmin";
+import { resolvePvAccess, requirePvAccess } from "@/lib/pvAccess";
 import * as XLSX from "xlsx";
 
 export const runtime = "nodejs";
@@ -236,6 +237,88 @@ async function invalidateProgressiviReportSnapshotsForDate(
   return reportHeaderIds.length;
 }
 
+// Storico append-only: ogni importazione riceve un nuovo identificativo.
+// La pulizia sotto si usa solo per annullare una importazione non completata.
+async function deleteUnfinishedHistoryUpload(uploadId: string): Promise<void> {
+  const { error: rowsErr } = await supabaseAdmin
+    .from("stock_history_upload_rows")
+    .delete()
+    .eq("upload_id", uploadId);
+  if (rowsErr) throw rowsErr;
+
+  const { error: uploadErr } = await supabaseAdmin
+    .from("stock_history_uploads")
+    .delete()
+    .eq("id", uploadId);
+  if (uploadErr) throw uploadErr;
+}
+
+async function saveHistoryUpload(input: {
+  pvId: string;
+  headerId: string | null;
+  categoryId: string | null;
+  subcategoryId: string | null;
+  date: string;
+  username: string;
+  filename: string;
+  rows: Array<{
+    item_code: string;
+    tot_carico_qta1: number | null;
+    tot_scarico_qta1: number | null;
+    giacenza_qta1_fiscale: number | null;
+  }>;
+}): Promise<string> {
+  const { data: upload, error: uploadErr } = await supabaseAdmin
+    .from("stock_history_uploads")
+    .insert({
+      pv_id: input.pvId,
+      inventory_header_id: input.headerId,
+      category_id: input.categoryId,
+      subcategory_id: input.subcategoryId,
+      reference_date: input.date,
+      uploaded_by_username: input.username,
+      source_type: "progressivi",
+      original_filename: input.filename,
+      row_count: input.rows.length,
+    })
+    .select("id")
+    .single();
+  if (uploadErr) throw uploadErr;
+  const uploadId = String(upload.id);
+
+  try {
+    // Blocchi ridotti per evitare richieste eccessive verso PostgREST.
+    const chunkSize = 300;
+    for (let i = 0; i < input.rows.length; i += chunkSize) {
+      const payload = input.rows.slice(i, i + chunkSize).map((row, offset) => ({
+        upload_id: uploadId,
+        row_number: i + offset + 1,
+        item_code: row.item_code,
+        qty_gestionale: row.giacenza_qta1_fiscale,
+        tot_carico_qta1: row.tot_carico_qta1,
+        tot_scarico_qta1: row.tot_scarico_qta1,
+        raw_data: {
+          giacenza_qta1_fiscale: row.giacenza_qta1_fiscale,
+          tot_carico_qta1: row.tot_carico_qta1,
+          tot_scarico_qta1: row.tot_scarico_qta1,
+        },
+      }));
+      const { error } = await supabaseAdmin
+        .from("stock_history_upload_rows")
+        .insert(payload);
+      if (error) throw error;
+    }
+  } catch (error) {
+    try {
+      await deleteUnfinishedHistoryUpload(uploadId);
+    } catch (cleanupError) {
+      console.error("[progressivi/upload] errore pulizia storico incompleto", cleanupError);
+    }
+    throw error;
+  }
+  return uploadId;
+}
+
 export async function POST(req: Request) {
   const session = parseSessionValue(cookies().get(COOKIE_NAME)?.value ?? null);
   if (!session || !["admin", "amministrativo"].includes(session.role)) {
@@ -266,10 +349,18 @@ export async function POST(req: Request) {
   }
 
   try {
+    const access = await resolvePvAccess(session);
+    if (access.profile !== "standard") {
+      return NextResponse.json({ ok: false, error: "FORBIDDEN" }, { status: 403 });
+    }
+    await requirePvAccess(access, pv_id, "write");
+
+    let headerCategoryId: string | null = null;
+    let headerSubcategoryId: string | null = null;
     if (inventory_header_id) {
       const { data: headerRow, error: headerErr } = await supabaseAdmin
         .from("inventories_headers")
-        .select("id,pv_id,inventory_date")
+        .select("id,pv_id,inventory_date,category_id,subcategory_id")
         .eq("id", inventory_header_id)
         .maybeSingle();
 
@@ -296,6 +387,8 @@ export async function POST(req: Request) {
           { status: 400 }
         );
       }
+      headerCategoryId = headerRow.category_id ?? null;
+      headerSubcategoryId = headerRow.subcategory_id ?? null;
     }
 
     const ab = await file.arrayBuffer();
@@ -388,6 +481,19 @@ export async function POST(req: Request) {
       );
     }
 
+    // Lo storico viene creato PRIMA di toccare i Progressivi operativi.
+    // Se fallisce, l'importazione si interrompe senza cancellare i dati attuali.
+    const historyUploadId = await saveHistoryUpload({
+      pvId: pv_id,
+      headerId: inventory_header_id,
+      categoryId: headerCategoryId,
+      subcategoryId: headerSubcategoryId,
+      date: inventory_date,
+      username: String(session.username ?? ""),
+      filename: file.name,
+      rows: rowsToWrite,
+    });
+
     // Nuova logica:
     // se abbiamo inventory_header_id cancelliamo solo il progressivo di quell'inventario.
     // Se manca, fallback legacy su pv_id + inventory_date.
@@ -402,6 +508,9 @@ export async function POST(req: Request) {
     const { error: deleteErr } = await deleteQuery;
 
     if (deleteErr) {
+      await deleteUnfinishedHistoryUpload(historyUploadId).catch((e) =>
+        console.error("[progressivi/upload] cleanup dopo delete fallita", e)
+      );
       return NextResponse.json({ ok: false, error: deleteErr.message }, { status: 500 });
     }
 
@@ -410,6 +519,9 @@ export async function POST(req: Request) {
       .insert(rowsToWrite);
 
     if (insertErr) {
+      await deleteUnfinishedHistoryUpload(historyUploadId).catch((e) =>
+        console.error("[progressivi/upload] cleanup dopo insert fallita", e)
+      );
       return NextResponse.json({ ok: false, error: insertErr.message }, { status: 500 });
     }
 
@@ -422,22 +534,28 @@ export async function POST(req: Request) {
 
       if (!hasRecount) {
   if (inventory_header_id) {
-    // invalida SOLO questo inventario
-    const { error: deleteRowsErr } = await supabaseAdmin
-      .from("progressivi_report_rows")
-      .delete()
-      .eq("report_header_id", inventory_header_id);
-
-    const { error: deleteHeaderErr } = await supabaseAdmin
+    // Recupera gli ID REALI dei report prima di eliminarne le righe.
+    const { data: snapshotHeaders, error: findErr } = await supabaseAdmin
       .from("progressivi_report_headers")
-      .delete()
+      .select("id")
       .eq("current_header_id", inventory_header_id);
+    if (findErr) throw findErr;
 
-    if (deleteRowsErr || deleteHeaderErr) {
-      throw new Error("Errore invalidazione snapshot specifico");
+    const reportIds = (snapshotHeaders ?? []).map((r) => String(r.id));
+    if (reportIds.length > 0) {
+      const { error: deleteRowsErr } = await supabaseAdmin
+        .from("progressivi_report_rows")
+        .delete()
+        .in("report_header_id", reportIds);
+      if (deleteRowsErr) throw deleteRowsErr;
+
+      const { error: deleteHeaderErr } = await supabaseAdmin
+        .from("progressivi_report_headers")
+        .delete()
+        .in("id", reportIds);
+      if (deleteHeaderErr) throw deleteHeaderErr;
     }
-
-    invalidated_report_snapshots = 1;
+    invalidated_report_snapshots = reportIds.length;
   } else {
     // fallback legacy (se manca header_id)
     invalidated_report_snapshots = await invalidateProgressiviReportSnapshotsForDate(
@@ -535,11 +653,15 @@ export async function POST(req: Request) {
     return NextResponse.json({
       ok: true,
       rows: rowsToWrite.length,
+      history_upload_id: historyUploadId,
       prev_date,
       invalidated_report_snapshots,
     });
   } catch (e: any) {
     console.error("[progressivi/upload] error", e);
-    return NextResponse.json({ ok: false, error: e?.message || "Errore upload progressivi" }, { status: 500 });
+    const message = e?.message || "Errore upload progressivi";
+    return NextResponse.json({ ok: false, error: message }, {
+      status: message === "FORBIDDEN" ? 403 : message === "UNAUTHORIZED" ? 401 : 500,
+    });
   }
 }
