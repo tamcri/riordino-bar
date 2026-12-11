@@ -295,46 +295,6 @@ async function saveRecountHistory(args: {
   return checkId;
 }
 
-// Lo storico iniziale manuale riguarda solo Tabacchi e Gratta e Vinci.
-// Prima controlliamo la categoria anagrafica (quando esiste); per gli
-// inventari Rapidi con category_id NULL usiamo il nome della sessione.
-// Non consideriamo un inventario Rapido generico automaticamente manuale.
-function isManualInitialInventoryName(name: string): boolean {
-  const normalized = String(name ?? "")
-    .toLocaleLowerCase("it-IT")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9&]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/^inventario\s+/, "");
-
-  return normalized === "tabacchi" ||
-    normalized === "gratta e vinci" ||
-    normalized === "gratta & vinci" ||
-    normalized === "gratta vinci" ||
-    normalized === "gratta e vinci g&v" ||
-    normalized === "gratta e vinci gv" ||
-    normalized === "g&v" ||
-    normalized === "gv";
-}
-
-async function isManualInitialInventory(categoryId: string | null, label: string): Promise<boolean> {
-  // Il nome dell'inventario Rapido e' necessario quando la categoria e' NULL.
-  if (!categoryId) return isManualInitialInventoryName(label);
-
-  const { data, error } = await supabaseAdmin
-    .from("categories")
-    .select("name")
-    .eq("id", categoryId)
-    .maybeSingle();
-  if (error) throw new Error(`Lettura categoria per storico iniziale: ${error.message}`);
-
-  // Quando c'e' una categoria anagrafica, e' quella a determinare il tipo:
-  // una nota libera con scritto "Tabacchi" non deve cambiare classificazione.
-  return isManualInitialInventoryName(String(data?.name ?? ""));
-}
-
 type InitialHistoryRow = {
   item_id: string;
   item_code: string;
@@ -1367,50 +1327,49 @@ export async function POST(req: Request) {
   let recountHistoryId: string | null = null;
   let initialHistoryId: string | null = null;
 
-  // Iniziale solo al primo salvataggio delle righe, non a una riconta o
-  // sovrascrittura. Consideriamo anche una intestazione orfana recuperata:
-  // l'header puo' esistere prima del primo salvataggio effettivo.
+  // Per ogni categoria registriamo una fotografia del primo conteggio fisico.
+  // Non creiamo un nuovo initial durante ricontate o sovrascritture.
+  // Gestiamo anche un header esistente ancora privo di righe salvate.
   const initialHeaderId = !alreadyExists && !recountMode
     ? (newInventoryHeaderId ?? (orphanHeaderExists ? existingId : null))
     : null;
 
   if (initialHeaderId) {
     try {
-      const manualInventory = await isManualInitialInventory(category_id, label_norm);
-      if (manualInventory) {
-        const initialRows: InitialHistoryRow[] = payload.map((r: any) => {
-          const itemId = String(r.item_id);
-          const meta = metaByItemId.get(itemId);
-          const normalized: NormalizedInventoryRow = {
-            item_id: itemId,
-            qty: Number(r.qty ?? 0),
-            qty_gr: Number(r.qty_gr ?? 0),
-            qty_ml: Number(r.qty_ml ?? 0),
-            um: meta?.um ?? null,
-            peso_kg: meta?.peso_kg ?? null,
-            volume_ml_per_unit: meta?.volume_ml_per_unit ?? null,
-          };
-          return {
-            item_id: itemId,
-            item_code: codeByItemId.get(itemId) || itemId,
-            description: descriptionByItemId.get(itemId) ?? null,
-            um: normalized.um,
-            qty_inventory: computeEffectiveInventoryValue(normalized),
-            new_qty: normalized.qty,
-            new_qty_gr: normalized.qty_gr,
-            new_qty_ml: normalized.qty_ml,
-          };
-        });
-        initialHistoryId = await saveInitialInventoryHistory({
-          pvId: pv_id,
-          headerId: initialHeaderId,
-          categoryId: category_id,
-          subcategoryId: subcategory_id,
-          inventoryDate: dateOrNull,
-          username: session.username,
-          rows: initialRows,
-        });
-      }
+      // Il primo conteggio fisico deve comparire per TUTTE le categorie.
+      // I Progressivi restano eventi gestionali separati.
+      const initialRows: InitialHistoryRow[] = payload.map((r: any) => {
+        const itemId = String(r.item_id);
+        const meta = metaByItemId.get(itemId);
+        const normalized: NormalizedInventoryRow = {
+          item_id: itemId,
+          qty: Number(r.qty ?? 0),
+          qty_gr: Number(r.qty_gr ?? 0),
+          qty_ml: Number(r.qty_ml ?? 0),
+          um: meta?.um ?? null,
+          peso_kg: meta?.peso_kg ?? null,
+          volume_ml_per_unit: meta?.volume_ml_per_unit ?? null,
+        };
+        return {
+          item_id: itemId,
+          item_code: codeByItemId.get(itemId) || itemId,
+          description: descriptionByItemId.get(itemId) ?? null,
+          um: normalized.um,
+          qty_inventory: computeEffectiveInventoryValue(normalized),
+          new_qty: normalized.qty,
+          new_qty_gr: normalized.qty_gr,
+          new_qty_ml: normalized.qty_ml,
+        };
+      });
+      initialHistoryId = await saveInitialInventoryHistory({
+        pvId: pv_id,
+        headerId: initialHeaderId,
+        categoryId: category_id,
+        subcategoryId: subcategory_id,
+        inventoryDate: dateOrNull,
+        username: session.username,
+        rows: initialRows,
+      });
     } catch (e: any) {
       console.error("[inventories/save] storico inventario iniziale fallito", e);
       warning = `Inventario salvato, ma storico iniziale non registrato: ${e?.message || "errore"}`;
