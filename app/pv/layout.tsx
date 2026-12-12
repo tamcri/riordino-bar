@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { parseSessionValue, COOKIE_NAME } from "@/lib/auth";
 import UserTopBarClient from "../../components/UserTopBarClient";
 import { resolvePvAccess } from "@/lib/pvAccess";
+import { supabaseAdmin } from "@/lib/supabaseAdmin";
 
 export default async function PvLayout({ children }: { children: React.ReactNode }) {
   const cookieStore = cookies();
@@ -23,6 +24,16 @@ export default async function PvLayout({ children }: { children: React.ReactNode
   // Il profilo autorizzativo viene letto dal database, non dai parametri della pagina.
   const access = await resolvePvAccess(session);
   const cashOnly = access.profile === "cash_operator";
+  let pendingRecounts = 0;
+  if (!cashOnly && access.assignedPvId) {
+    const { count, error } = await supabaseAdmin
+      .from("inventory_recount_requests")
+      .select("id", { count: "exact", head: true })
+      .eq("pv_id", access.assignedPvId)
+      .in("status", ["pending", "in_progress"]);
+    if (error) console.error("[pv/layout] conteggio ricontate", error.message);
+    else pendingRecounts = count ?? 0;
+  }
 
   return (
     <div className="min-h-screen bg-gray-100">
@@ -57,6 +68,14 @@ export default async function PvLayout({ children }: { children: React.ReactNode
             className="inline-flex items-center rounded-xl px-4 py-2 text-sm font-medium bg-emerald-700 text-white hover:bg-emerald-800"
           >
             Storico Inventari
+          </Link>
+
+          <Link
+            href="/pv/ricontate"
+            className="inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-medium bg-teal-700 text-white hover:bg-teal-800"
+          >
+            Ricontate richieste
+            {pendingRecounts > 0 && <span className="rounded-full bg-white px-2 py-0.5 text-xs font-bold text-teal-800">{pendingRecounts}</span>}
           </Link>
 
           <Link

@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import ClosurePreview from "./ClosurePreview";
 import { useEffect, useMemo, useState } from "react";
 
 type Pv = { id: string; code: string; name: string };
@@ -19,7 +20,17 @@ type Event = {
   filename?: string;
   row_count?: number;
   scope_type?: string;
+  upload_id?: string | null;
 };
+type InventoryGroup = {
+  key: string;
+  header: Header | null;
+  label: string;
+  date: string;
+  events: Event[];
+  lastTimestamp: number;
+};
+
 type Detail = { header: Record<string, any>; rows: Record<string, any>[]; truncated?: boolean };
 type TimelineEvent = {
   id: string; kind: "upload" | "check"; type: string; timestamp: string;
@@ -76,7 +87,7 @@ const formatTime = (d: string) => d ? new Date(d).toLocaleString("it-IT") : "—
 const numeric = (v: any) => v == null || v === "" ? "—" : Number(v).toLocaleString("it-IT", { maximumFractionDigits: 3 });
 const typeLabel = (e: Event) => e.kind === "upload"
   ? e.type === "progressivi" ? "Caricamento Progressivi" : "Caricamento Compara"
-  : e.type === "initial" ? "Inventario iniziale" : e.type === "recount" ? "Riconta" : e.type === "verification" ? "Verifica" : "Comparazione";
+  : e.type === "initial" ? (e.upload_id ? "Confronto" : "Inventario iniziale") : e.type === "recount" ? "Riconta" : e.type === "verification" ? "Verifica" : "Comparazione";
 
 export default function StoricoGiacenzeClient() {
   const [pvs, setPvs] = useState<Pv[]>([]);
@@ -85,7 +96,9 @@ export default function StoricoGiacenzeClient() {
   const [dateTo, setDateTo] = useState("");
   const [inventoryId, setInventoryId] = useState("");
   const [headers, setHeaders] = useState<Header[]>([]);
+  const [closedHeaderIds, setClosedHeaderIds] = useState<string[]>([]);
   const [events, setEvents] = useState<Event[]>([]);
+  const [expandedInventoryKey, setExpandedInventoryKey] = useState<string | null>(null);
   const [limited, setLimited] = useState(false);
   const [busy, setBusy] = useState(false);
   const [detailBusy, setDetailBusy] = useState(false);
@@ -106,6 +119,10 @@ export default function StoricoGiacenzeClient() {
   const [searchLoading, setSearchLoading] = useState(false);
   const [articleSearchError, setArticleSearchError] = useState("");
   const [chosenArticle, setChosenArticle] = useState<SearchItem | null>(null);
+  const [recountSelectedIds, setRecountSelectedIds] = useState<string[]>([]);
+  const [recountSending, setRecountSending] = useState(false);
+  const [recountFeedback, setRecountFeedback] = useState("");
+  const [recountError, setRecountError] = useState("");
 
   // Il filtro articolo e' indipendente dal filtro inventario e dal periodo della cronologia operazioni.
   useEffect(() => {
@@ -188,7 +205,7 @@ export default function StoricoGiacenzeClient() {
     return () => { alive = false; };
   }, []);
 
-  useEffect(() => { setInventoryId(""); }, [pvId, dateFrom, dateTo]);
+  useEffect(() => { setInventoryId(""); setExpandedInventoryKey(null); }, [pvId, dateFrom, dateTo]);
 
   useEffect(() => {
     if (!pvId) return;
@@ -206,8 +223,8 @@ export default function StoricoGiacenzeClient() {
         const res = await fetch(`/api/admin/stock-history?${params}`, { cache: "no-store" });
         const json = await res.json();
         if (!res.ok || !json?.ok) throw new Error(json?.error || "Impossibile leggere lo storico");
-        if (alive) { setEvents(json.events ?? []); setHeaders(json.headers ?? []); setLimited(Boolean(json.limited)); }
-      } catch (e: any) { if (alive) { setError(e?.message || "Errore"); setEvents([]); } }
+        if (alive) { setEvents(json.events ?? []); setHeaders(json.headers ?? []); setClosedHeaderIds((json.closures ?? []).map((c: { inventory_header_id: string }) => c.inventory_header_id)); setLimited(Boolean(json.limited)); }
+      } catch (e: any) { if (alive) { setError(e?.message || "Errore"); setEvents([]); setClosedHeaderIds([]); } }
       finally { if (alive) setBusy(false); }
     })();
     return () => { alive = false; };
@@ -220,6 +237,9 @@ export default function StoricoGiacenzeClient() {
     setOnlyChanges(false);
     setQuery("");
     setDetailBusy(true);
+    setRecountSelectedIds([]);
+    setRecountFeedback("");
+    setRecountError("");
     try {
       const res = await fetch(`/api/admin/stock-history/${event.kind}/${event.id}`, { cache: "no-store" });
       const json = await res.json();
@@ -241,8 +261,73 @@ export default function StoricoGiacenzeClient() {
     return true;
   }), [detail, query, onlyChanges, selected]);
 
+  // Una comparazione salvata ha un upload_id: non confonderla con il primo inventario.
+  const selectedHeaderId = String(selected?.header_id || detail?.header?.inventory_header_id || "");
+  const selectedClosed = selectedHeaderId ? closedHeaderIds.includes(selectedHeaderId) : false;
+  const canRequestRecount = !selectedClosed && selected?.kind === "check" && Boolean(detail?.header?.upload_id) && Boolean(selectedHeaderId);
+  const selectableRows = (detail?.rows ?? []).filter((row) => typeof row.item_id === "string" && /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(row.item_id));
+  const selectableIds = Array.from(new Set(selectableRows.map((row) => String(row.item_id))));
+
+  function toggleRecountItem(id: string) {
+    setRecountSelectedIds((prev) => prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]);
+    setRecountError("");
+    setRecountFeedback("");
+  }
+
+  async function sendRecountRequest() {
+    if (!selected || !detail || !pvId || !canRequestRecount || recountSelectedIds.length === 0 || recountSending) return;
+    if (detail.truncated) { setRecountError("Dettaglio incompleto: impossibile inviare una richiesta."); return; }
+    const labels = `${pvName?.code || "PV"} — ${selected.label}`;
+    if (!window.confirm(`Confermi la riconta di ${recountSelectedIds.length} articoli per ${labels}?`)) return;
+    setRecountSending(true);
+    setRecountError("");
+    setRecountFeedback("");
+    try {
+      const res = await fetch("/api/admin/inventory-recount-requests", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ check_id: selected.id, item_ids: recountSelectedIds }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.ok) throw new Error(json?.error || "Invio riconta non riuscito");
+      setRecountFeedback(`Richiesta creata (${recountSelectedIds.length} articoli). ID: ${json.request_id}. È disponibile nella pagina Ricontate richieste del PV.`);
+      setRecountSelectedIds([]);
+    } catch (e: any) {
+      setRecountError(e?.message || "Errore creazione riconta");
+    } finally { setRecountSending(false); }
+  }
+
   const recountChanges = selected?.type === "recount" && selected.kind === "check" ? (detail?.rows ?? []).filter((row) =>
     ["qty", "qty_gr", "qty_ml"].some((key) => Number(row[`old_${key}`] ?? 0) !== Number(row[`new_${key}`] ?? 0))).length : null;
+  // Raggruppiamo per ID inventario, non per data o etichetta: nello stesso giorno
+  // possono esistere conteggi distinti con lo stesso nome.
+  const inventoryGroups = useMemo<InventoryGroup[]>(() => {
+    const byId = new Map(headers.map((h) => [h.id, h]));
+    const groups = new Map<string, InventoryGroup>();
+    for (const event of events) {
+      const key = event.header_id ? `header:${event.header_id}` : `unlinked:${event.kind}:${event.id}`;
+      const header = event.header_id ? (byId.get(event.header_id) ?? null) : null;
+      const stamp = new Date(event.timestamp).getTime() || 0;
+      let group = groups.get(key);
+      if (!group) {
+        group = {
+          key, header, label: header?.label || event.label || "Inventario senza nome",
+          date: header?.inventory_date || event.date, events: [], lastTimestamp: stamp,
+        };
+        groups.set(key, group);
+      }
+      group.events.push(event);
+      group.lastTimestamp = Math.max(group.lastTimestamp, stamp);
+    }
+    return [...groups.values()]
+      .map((group) => ({
+        ...group,
+        events: [...group.events].sort((a, b) =>
+          (new Date(a.timestamp).getTime() || 0) - (new Date(b.timestamp).getTime() || 0)),
+      }))
+      .sort((a, b) => b.lastTimestamp - a.lastTimestamp);
+  }, [events, headers]);
+
   const pvName = pvs.find((p) => p.id === pvId);
 
   return (
@@ -267,7 +352,7 @@ export default function StoricoGiacenzeClient() {
               <input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} className="mt-1 w-full rounded-xl border p-3" />
             </label>
             <label className="text-sm font-medium">Inventario
-              <select value={inventoryId} onChange={(e) => setInventoryId(e.target.value)} className="mt-1 w-full rounded-xl border p-3">
+              <select value={inventoryId} onChange={(e) => { setInventoryId(e.target.value); setExpandedInventoryKey(null); }} className="mt-1 w-full rounded-xl border p-3">
                 <option value="">Tutti gli inventari</option>
                 {headers.map((h) => <option key={h.id} value={h.id}>{formatDate(h.inventory_date)} — {h.label || "Senza nome"}</option>)}
               </select>
@@ -301,22 +386,81 @@ export default function StoricoGiacenzeClient() {
           {chosenArticle && <p className="mt-2 text-xs text-slate-600">Articolo selezionato: <b>{chosenArticle.code}</b>. La cronologia completa compare qui sotto.</p>}
         </section>
         {error && <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</div>}
-        <section className="rounded-2xl border bg-white p-4">
-          <div className="mb-3 flex items-center justify-between gap-3"><h2 className="font-semibold">Cronologia operazioni ({events.length})</h2>{busy && <span className="text-sm text-slate-500">Caricamento…</span>}</div>
-          {limited && <p className="mb-3 text-sm text-amber-800">Risultati limitati alle 150 operazioni più recenti per tipologia e ai 400 inventari più recenti. Restringi le date per vedere eventi meno recenti.</p>}
+        <section className="rounded-2xl border bg-white p-4 md:p-5">
+          <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="font-semibold text-slate-900">Inventari e cronologia</h2>
+              <p className="mt-1 text-sm text-slate-600">
+                {inventoryGroups.length} inventari · {events.length} operazioni. Apri un inventario per consultare i suoi passaggi, dal primo conteggio alle ricontate.
+              </p>
+            </div>
+            {busy && <span className="text-sm text-slate-500">Caricamento…</span>}
+          </div>
+          {limited && <p className="mb-3 rounded-xl bg-amber-50 p-3 text-sm text-amber-800">Lo storico è parziale: il server limita gli eventi più recenti. Restringi le date per vedere tutte le operazioni dell'inventario interessato.</p>}
           {!busy && !events.length && !error && <p className="py-5 text-sm text-slate-500">Nessuna operazione trovata per questi filtri.</p>}
-          <div className="space-y-2">
-            {events.map((event) => <button key={`${event.kind}-${event.id}`} type="button" onClick={() => openEvent(event)}
-              className={`w-full rounded-xl border p-3 text-left hover:bg-slate-50 ${selected?.id === event.id && selected.kind === event.kind ? "border-slate-900 bg-slate-50" : ""}`}>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div><span className="font-semibold">{typeLabel(event)}</span><span className="ml-2 text-sm text-slate-600">{event.label}</span></div>
-                <span className="text-xs text-slate-500">{formatTime(event.timestamp)}</span>
-              </div>
-              <div className="mt-1 text-xs text-slate-500">Data inventario: {formatDate(event.date)} · Operatore: {event.operator || "—"}
-                {event.scope_type ? ` · ${event.scope_type === "partial" ? "Parziale" : "Completa"}` : ""}
-                {event.filename ? ` · ${event.filename}` : ""}
-              </div>
-            </button>)}
+          <div className="space-y-3">
+            {inventoryGroups.map((group) => {
+              const expanded = expandedInventoryKey === group.key || (inventoryId === group.header?.id && expandedInventoryKey !== "");
+              const recounts = group.events.filter((e) => e.kind === "check" && e.type === "recount").length;
+              const uploads = group.events.filter((e) => e.kind === "upload").length;
+              const comparisons = group.events.filter((e) => e.kind === "check" && Boolean(e.type !== "recount" && e.type !== "initial")).length;
+              const hasRecounts = recounts > 0;
+              const isClosed = Boolean(group.header?.id && closedHeaderIds.includes(group.header.id));
+              return <article key={group.key} className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
+                <button type="button" className={`w-full px-4 py-4 text-left hover:bg-slate-50 ${expanded ? "bg-slate-50" : ""}`}
+                  aria-expanded={expanded}
+                  onClick={() => setExpandedInventoryKey(expanded ? (inventoryId === group.header?.id ? "" : null) : group.key)}>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-base font-semibold text-slate-900">{group.label}</span>
+                        <span aria-hidden="true" className="text-slate-500">{expanded ? "▴" : "▾"}</span>
+                      </div>
+                      <p className="mt-1 text-xs text-slate-600">{formatDate(group.date)} · Ultima operazione: {formatTime(group.events[group.events.length - 1]?.timestamp || "")}</p>
+                      {!group.header && <p className="mt-1 text-xs text-amber-800">Operazione senza inventario identificato: non è stata unita ad altri inventari.</p>}
+                    </div>
+                    <span className={`rounded-full px-3 py-1 text-xs font-medium ${isClosed ? "bg-slate-900 text-white" : hasRecounts ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-700"}`}>
+                      {isClosed ? "Chiuso" : hasRecounts ? "Ricontato" : "Storico disponibile"}
+                    </span>
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2 text-xs">
+                    <span className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200">{group.events.length} operazioni</span>
+                    <span className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200">{uploads} caricamenti</span>
+                    <span className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200">{comparisons} verifiche</span>
+                    <span className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200">{recounts} ricontate</span>
+                  </div>
+                </button>
+                {expanded && <div className="border-t bg-white p-3 md:p-4">
+                  <p className="mb-3 text-xs text-slate-500">Operazioni in ordine cronologico. Seleziona un passaggio per consultare i dettagli e, dove previsto, richiedere una riconta.</p>
+                  <ol className="space-y-2">
+                    {group.events.map((event, index) => {
+                      const active = selected?.id === event.id && selected.kind === event.kind;
+                      return <li key={`${event.kind}-${event.id}`} className="flex items-start gap-3">
+                        <span className="mt-3 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-slate-100 text-xs font-semibold text-slate-600">{index + 1}</span>
+                        <button type="button" onClick={() => void openEvent(event)}
+                          className={`min-w-0 flex-1 rounded-xl border p-3 text-left hover:bg-blue-50 ${active ? "border-blue-600 bg-blue-50" : "border-slate-200"}`}>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-900">{typeLabel(event)}</span>
+                            <span className="text-xs text-slate-500">{formatTime(event.timestamp)}</span>
+                          </div>
+                          <p className="mt-1 text-xs text-slate-600">Operatore: {event.operator || "—"}
+                            {event.scope_type ? ` · ${event.scope_type === "partial" ? "Parziale" : "Completa"}` : ""}
+                            {event.filename ? ` · File: ${event.filename}` : ""}
+                          </p>
+                          <span className="mt-2 inline-block text-xs font-medium text-blue-700">{active ? "Dettaglio selezionato ↓" : "Visualizza dettaglio ↓"}</span>
+                        </button>
+                      </li>;
+                    })}
+                  </ol>
+                  {group.header?.id && <ClosurePreview key={group.header.id} headerId={group.header.id}
+                    onClosed={() => {
+                      setClosedHeaderIds((previous) => previous.includes(group.header!.id) ? previous : [...previous, group.header!.id]);
+                      setRecountSelectedIds([]);
+                    }} />}
+                  <p className="mt-4 border-t pt-3 text-xs text-slate-500">{isClosed ? "Inventario chiuso definitivamente: ulteriori ricontate non consentite." : "Il report resta provvisorio finche' l'Admin non chiude l'inventario."}</p>
+                </div>}
+              </article>;
+            })}
           </div>
         </section>
         {timelineOpen && <section className="rounded-2xl border border-blue-200 bg-white p-4 md:p-5">
@@ -378,14 +522,29 @@ export default function StoricoGiacenzeClient() {
               <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Cerca codice o descrizione" className="w-full max-w-sm rounded-xl border px-3 py-2 text-sm" />
               {selected.kind === "check" && <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={onlyChanges} onChange={(e) => setOnlyChanges(e.target.checked)} /> Solo differenze / modifiche</label>}
             </div>
+            {selectedClosed && <div className="mb-3 rounded-xl border border-slate-300 bg-slate-50 p-3 text-sm text-slate-700">Inventario chiuso definitivamente: non puoi inviare nuove richieste di riconta.</div>}
+             {canRequestRecount && <div className="mb-3 rounded-xl border border-blue-200 bg-blue-50 p-3 space-y-3">
+              <div><h3 className="font-semibold text-sm text-slate-900">Riconta guidata dall'Admin</h3>
+                <p className="text-xs text-slate-600 mt-1">Seleziona anche articoli senza differenze. Soltanto quelli selezionati saranno richiesti al PV; questa operazione non modifica le giacenze.</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" className="rounded-lg border bg-white px-3 py-2 text-xs hover:bg-slate-50" onClick={() => setRecountSelectedIds(selectableIds)} disabled={recountSending || Boolean(detail.truncated)}>Seleziona tutti ({selectableIds.length})</button>
+                <button type="button" className="rounded-lg border bg-white px-3 py-2 text-xs hover:bg-slate-50" onClick={() => setRecountSelectedIds([])} disabled={recountSending}>Deseleziona</button>
+                <span className="text-sm font-medium">{recountSelectedIds.length} selezionati</span>
+                <button type="button" className="ml-auto rounded-lg bg-slate-900 px-4 py-2 text-sm text-white disabled:opacity-50" onClick={sendRecountRequest} disabled={recountSending || !recountSelectedIds.length || Boolean(detail.truncated)}>{recountSending ? "Invio..." : "Richiedi riconta al PV"}</button>
+              </div>
+              {detail.truncated && <p className="text-xs text-amber-800">Il dettaglio è troncato: invio disabilitato.</p>}
+              {recountError && <p role="alert" className="text-sm text-red-700">{recountError}</p>}
+              {recountFeedback && <p role="status" className="text-sm text-green-800">{recountFeedback}</p>}
+            </div>}
             <div className="max-h-[70vh] overflow-auto rounded-xl border">
               <table className="min-w-full text-left text-sm"><thead className="sticky top-0 bg-slate-100 text-slate-700"><tr>
-                <th className="whitespace-nowrap p-3">Codice</th><th className="min-w-52 p-3">Descrizione</th>
+                {canRequestRecount && <th className="p-3 text-center">Riconta</th>}<th className="whitespace-nowrap p-3">Codice</th><th className="min-w-52 p-3">Descrizione</th>
                 {selected.kind === "upload" ? <><th className="p-3 text-right">Qtà gestionale</th><th className="p-3 text-right">Carico</th><th className="p-3 text-right">Scarico</th></> :
                   selected.type === "recount" ? <><th className="p-3 text-right">Prima PZ</th><th className="p-3 text-right">Dopo PZ</th><th className="p-3 text-right">Prima GR</th><th className="p-3 text-right">Dopo GR</th><th className="p-3 text-right">Prima ML</th><th className="p-3 text-right">Dopo ML</th></> :
                   <><th className="p-3 text-center">Cont.</th><th className="p-3 text-right">Qtà fisica</th><th className="p-3 text-right">Qtà gestionale</th><th className="p-3 text-right">Differenza</th><th className="p-3 text-right">Valore €</th></>}
               </tr></thead><tbody className="divide-y">
-                {filteredRows.map((row, i) => <tr key={String(row.id || i)} className="hover:bg-slate-50"><td className="p-3 font-medium">{row.item_code || "—"}</td><td className="p-3">{row.description || "—"}{row.item_id && <button type="button" className="ml-3 whitespace-nowrap rounded-lg border border-blue-200 px-2 py-1 text-xs text-blue-700 hover:bg-blue-50" onClick={() => openTimeline(String(row.item_id))}>Cronologia</button>}</td>
+                {filteredRows.map((row, i) => <tr key={String(row.id || i)} className="hover:bg-slate-50">{canRequestRecount && <td className="p-3 text-center"><input type="checkbox" aria-label={`Richiedi riconta per ${row.item_code || "articolo"}`} checked={recountSelectedIds.includes(String(row.item_id))} disabled={!row.item_id || recountSending || Boolean(detail.truncated)} onChange={() => toggleRecountItem(String(row.item_id))} /></td>}<td className="p-3 font-medium">{row.item_code || "—"}</td><td className="p-3">{row.description || "—"}{row.item_id && <button type="button" className="ml-3 whitespace-nowrap rounded-lg border border-blue-200 px-2 py-1 text-xs text-blue-700 hover:bg-blue-50" onClick={() => openTimeline(String(row.item_id))}>Cronologia</button>}</td>
                   {selected.kind === "upload" ? <><td className="p-3 text-right">{numeric(row.qty_gestionale)}</td><td className="p-3 text-right">{numeric(row.tot_carico_qta1)}</td><td className="p-3 text-right">{numeric(row.tot_scarico_qta1)}</td></> :
                     selected.type === "recount" ? <><td className="p-3 text-right">{numeric(row.old_qty)}</td><td className="p-3 text-right">{numeric(row.new_qty)}</td><td className="p-3 text-right">{numeric(row.old_qty_gr)}</td><td className="p-3 text-right">{numeric(row.new_qty_gr)}</td><td className="p-3 text-right">{numeric(row.old_qty_ml)}</td><td className="p-3 text-right">{numeric(row.new_qty_ml)}</td></> :
                     <><td className="p-3 text-center">{row.was_counted ? "Sì" : "No"}</td><td className="p-3 text-right">{row.was_counted ? numeric(row.qty_inventory) : "—"}</td><td className="p-3 text-right">{numeric(row.qty_gestionale)}</td><td className="p-3 text-right">{numeric(row.difference_qty)}</td><td className="p-3 text-right">{numeric(row.difference_value_eur)}</td></>}

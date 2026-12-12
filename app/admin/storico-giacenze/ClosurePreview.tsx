@@ -1,0 +1,199 @@
+"use client";
+
+import { useState } from "react";
+
+type ReportRow = {
+  item_id: string | null;
+  code: string;
+  description: string;
+  um: string;
+  gestionale: number | null;
+  fisico: number | null;
+  counted: boolean;
+  recounted: boolean;
+  price: number | null;
+  difference: number | null;
+  value: number | null;
+  comparable: boolean;
+};
+type Preview = {
+  ok: true;
+  available: boolean;
+  closed?: boolean;
+  closure?: { closed_by_username: string; closed_at: string };
+  reason?: string;
+  header?: { label: string | null; date: string; operatore: string | null; pv: string };
+  baseline?: { timestamp: string };
+  warnings?: string[];
+  summary?: {
+    total: number;
+    not_counted: number;
+    not_comparable: number;
+    unpriced: number;
+    recounts: number;
+    open_requests: number;
+    shortage: number;
+    surplus: number;
+    net: number;
+  };
+  rows?: ReportRow[];
+};
+const number = (v: number | null) => v == null ? "—" : v.toLocaleString("it-IT", { maximumFractionDigits: 3 });
+const money = (v: number) => v.toLocaleString("it-IT", { style: "currency", currency: "EUR" });
+const date = (v: string) => new Date(v).toLocaleString("it-IT");
+
+export default function ClosurePreview({ headerId, onClosed }: { headerId: string; onClosed?: () => void }) {
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState<"synthetic" | "full" | null>(null);
+  const [error, setError] = useState("");
+  const [onlyDifferences, setOnlyDifferences] = useState(false);
+  const [search, setSearch] = useState("");
+
+  async function load() {
+    if (busy || closing) return;
+    setBusy(true);
+    setError("");
+    setPreview(null);
+    try {
+      const params = new URLSearchParams({ inventory_header_id: headerId });
+      const res = await fetch(`/api/admin/stock-history/closure-preview?${params}`, { cache: "no-store" });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.ok) throw new Error(json?.error || "Impossibile calcolare il report");
+      setPreview(json as Preview);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Errore caricamento report");
+    } finally { setBusy(false); }
+  }
+
+  async function closeInventory() {
+    if (!preview?.available || preview.closed || closing || !preview.summary) return;
+    if (preview.summary.open_requests > 0) {
+      setError("Completa o annulla prima tutte le richieste di riconta aperte.");
+      return;
+    }
+    if (!window.confirm("Confermi la CHIUSURA DEFINITIVA di questo inventario? Le quantita' e il report saranno congelati. Non sara' piu' possibile richiedere nuove ricontate per questo inventario.")) return;
+    setClosing(true);
+    setError("");
+    try {
+      const res = await fetch("/api/admin/stock-history/closure-preview/close", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ inventory_header_id: headerId }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.ok) throw new Error(json?.error || "Chiusura non riuscita");
+      const p = new URLSearchParams({ inventory_header_id: headerId });
+      const refresh = await fetch(`/api/admin/stock-history/closure-preview?${p}`, { cache: "no-store" });
+      const fresh = await refresh.json().catch(() => null);
+      if (!refresh.ok || !fresh?.ok) throw new Error("Inventario chiuso, ma impossibile aggiornare la schermata. Ricarica la pagina.");
+      setPreview(fresh as Preview);
+      if (fresh.closed === true) onClosed?.();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Errore chiusura");
+    } finally { setClosing(false); }
+  }
+
+  function closePreview() {
+    setPreview(null);
+    setError("");
+    setSearch("");
+    setOnlyDifferences(false);
+  }
+
+  async function downloadPdf(mode: "synthetic" | "full") {
+    if (!preview?.available || pdfBusy) return;
+    setPdfBusy(mode);
+    setError("");
+    try {
+      const params = new URLSearchParams({ inventory_header_id: headerId, mode });
+      const res = await fetch(`/api/admin/stock-history/closure-preview/pdf?${params}`, { cache: "no-store" });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        throw new Error(body?.error || "Impossibile scaricare il PDF");
+      }
+      const blob = await res.blob();
+      if (!blob.size) throw new Error("Il PDF ricevuto è vuoto");
+      const objectUrl = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objectUrl;
+      a.download = `report_${mode === "synthetic" ? "sintetico" : "completo"}_${preview.closed ? "definitivo" : "provvisorio"}_${(preview.header?.date || "inventario").replace(/[^0-9-]/g, "")}_${headerId.slice(0, 8)}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 30000);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Errore scaricamento PDF");
+    } finally { setPdfBusy(null); }
+  }
+
+  const rows = (preview?.rows || []).filter(r => {
+    if (onlyDifferences && (r.difference == null || r.difference === 0)) return false;
+    return `${r.code} ${r.description}`.toLowerCase().includes(search.trim().toLowerCase());
+  });
+  const summary = preview?.summary;
+  return <section className="mt-4 rounded-xl border border-blue-200 bg-blue-50/40 p-3 md:p-4">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h3 className="font-semibold text-slate-900">{preview?.closed ? "Report definitivo dell’inventario" : "Anteprima report di chiusura"}</h3>
+        <p className="mt-1 text-xs text-slate-600">{preview?.closed ? "Risultati approvati e congelati alla chiusura. PDF sintetico e completo definitivi." : "Calcolo provvisorio, senza chiudere l'inventario e senza salvare modifiche."}</p>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {preview?.available && <>
+          <button type="button" className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm text-slate-800 hover:bg-slate-100 disabled:opacity-50" onClick={() => void downloadPdf("synthetic")} disabled={busy || Boolean(pdfBusy)}>
+            {pdfBusy === "synthetic" ? "Preparazione…" : "PDF sintetico"}
+          </button>
+          <button type="button" className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm text-slate-800 hover:bg-slate-100 disabled:opacity-50" onClick={() => void downloadPdf("full")} disabled={busy || Boolean(pdfBusy)}>
+            {pdfBusy === "full" ? "Preparazione…" : "PDF completo"}
+          </button>
+        </>}
+        {preview?.available && !preview.closed && <button type="button" className="rounded-xl bg-emerald-800 px-4 py-2 text-sm text-white disabled:opacity-50" onClick={() => void closeInventory()} disabled={busy || closing || Boolean(pdfBusy) || (preview.summary?.open_requests ?? 0) > 0} title={(preview.summary?.open_requests ?? 0) > 0 ? "Ci sono ricontate aperte" : "Registra la chiusura definitiva"}>{closing ? "Chiusura in corso…" : "Chiudi inventario definitivamente"}</button>}
+        {preview && <button type="button" className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm text-slate-800 hover:bg-slate-100" onClick={closePreview} disabled={busy || Boolean(pdfBusy)}>{preview.closed ? "Chiudi report" : "Chiudi anteprima"}</button>}
+        {!preview?.closed && <button type="button" className="rounded-xl bg-slate-900 px-4 py-2 text-sm text-white disabled:opacity-50" onClick={() => void load()} disabled={busy || closing || Boolean(pdfBusy)}>
+          {busy ? "Calcolo in corso…" : preview ? "Ricalcola anteprima" : "Genera anteprima"}
+        </button>}
+      </div>
+    </div>
+    {error && <p role="alert" className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+    {preview?.available === false && <p className="mt-3 text-sm text-amber-900">{preview.reason}</p>}
+    {preview?.available && summary && <div className="mt-4 space-y-3">
+      {preview.closed && <p className="rounded-lg border border-emerald-200 bg-white p-3 text-sm text-emerald-800"><strong>Inventario chiuso definitivamente</strong> · {preview.closure?.closed_by_username || "Admin"} · {preview.closure?.closed_at ? date(preview.closure.closed_at) : ""}. I PDF disponibili ora sono definitivi.</p>}
+      <div className="text-xs text-slate-600">{preview.header?.pv} · {preview.header?.label} · Inventario {preview.header?.date}
+        {preview.baseline?.timestamp ? ` · Ultimo confronto ${date(preview.baseline.timestamp)}` : ""}
+      </div>
+      <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+        <div className="rounded-xl border bg-white p-3"><p className="text-xs text-slate-600">Ammanchi valorizzati</p><p className="mt-1 text-lg font-bold text-red-700">{money(summary.shortage)}</p></div>
+        <div className="rounded-xl border bg-white p-3"><p className="text-xs text-slate-600">Eccedenze valorizzate</p><p className="mt-1 text-lg font-bold text-emerald-700">{money(summary.surplus)}</p></div>
+        <div className="rounded-xl border bg-white p-3"><p className="text-xs text-slate-600">Saldo netto valorizzato</p><p className="mt-1 text-lg font-bold">{money(summary.net)}</p></div>
+        <div className="rounded-xl border bg-white p-3"><p className="text-xs text-slate-600">Articoli non contati</p><p className="mt-1 text-lg font-bold text-amber-800">{summary.not_counted}</p></div>
+      </div>
+      {(summary.not_comparable > 0 || summary.unpriced > 0 || summary.open_requests > 0) &&
+        <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+          Attenzione: {summary.not_comparable} articoli non confrontabili, {summary.unpriced} differenze senza prezzo e {summary.open_requests} richieste di riconta aperte.
+          I totali in euro comprendono solo le righe valorizzabili.{preview.closed ? " Le altre righe restano escluse dalla valorizzazione del report definitivo approvato." : " Il riepilogo è ancora provvisorio."}
+        </p>}
+      {preview.warnings?.filter(warning => !preview.closed || !/anteprima provvisoria|calcolo provvisorio|report provvisorio/i.test(warning)).map((warning, index) => <p key={index} className="text-xs text-slate-600">{warning}</p>)}
+      <div className="flex flex-wrap items-center gap-3">
+        <input aria-label="Cerca articolo nel report" className="min-w-0 flex-1 rounded-lg border bg-white px-3 py-2 text-sm" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Cerca articolo" />
+        <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={onlyDifferences} onChange={(e) => setOnlyDifferences(e.target.checked)} /> Solo differenze</label>
+      </div>
+      <div className="max-h-[65vh] overflow-auto rounded-xl border bg-white">
+        <table className="min-w-full text-left text-xs md:text-sm">
+          <thead className="sticky top-0 bg-slate-100"><tr>
+            <th className="p-2">Codice</th><th className="min-w-44 p-2">Articolo</th><th className="p-2">UM</th>
+            <th className="p-2 text-right">TeamSystem</th><th className="p-2 text-right">Fisico finale</th>
+            <th className="p-2 text-right">Differenza</th><th className="p-2 text-right">Valore €</th>
+          </tr></thead>
+          <tbody className="divide-y">{rows.map((r, i) => <tr key={`${r.item_id || r.code}-${i}`}>
+            <td className="p-2 font-semibold">{r.code}</td><td className="p-2">{r.description}{r.recounted && <span className="ml-1 text-xs text-blue-700">· Ricontato</span>}</td>
+            <td className="p-2">{r.um}</td><td className="p-2 text-right">{number(r.gestionale)}</td>
+            <td className="p-2 text-right">{r.counted ? number(r.fisico) : <span className="text-amber-700">Non contato</span>}</td>
+            <td className="p-2 text-right">{number(r.difference)}</td>
+            <td className="p-2 text-right">{r.value === null ? "—" : money(r.value)}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+      <p className="text-xs text-slate-600">Righe visualizzate: {rows.length} di {summary.total}. {preview.closed ? "Report definitivo congelato alla chiusura." : "Report provvisorio: l'Admin puo' chiudere questo inventario."}</p>
+    </div>}
+  </section>;
+}
