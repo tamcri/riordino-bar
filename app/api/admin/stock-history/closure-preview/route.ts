@@ -91,6 +91,28 @@ export async function GET(req: Request) {
     const { data: openRequests, error: rError } = await supabaseAdmin.from("inventory_recount_requests")
       .select("id").eq("inventory_header_id", headerId).in("status", ["pending", "in_progress"]).limit(1);
     if (rError) throw new Error(rError.message);
+    const { data: completedRequests, error: doneError } = await supabaseAdmin
+      .from("inventory_recount_requests").select("id,completed_at")
+      .eq("inventory_header_id", headerId).eq("status", "completed")
+      .order("completed_at", { ascending: false }).limit(2000);
+    if (doneError) throw new Error(doneError.message);
+    const reqIds = (completedRequests || []).map(r => r.id);
+    let pendingApproval = 0;
+    for (let i=0;i<reqIds.length;i+=100) {
+      const { count, error } = await supabaseAdmin.from("inventory_recount_request_items")
+        .select("id",{count:"exact",head:true})
+        .in("request_id", reqIds.slice(i,i+100)).is("applied_at",null);
+      if (error) throw new Error(error.message);
+      pendingApproval += count ?? 0;
+    }
+    const { data: baselineUpload, error: uploadError } = await supabaseAdmin
+      .from("stock_history_uploads").select("uploaded_at")
+      .eq("id", baseline.upload_id).single();
+    if (uploadError) throw new Error(uploadError.message);
+    const lastCompleted = completedRequests?.[0]?.completed_at ?? null;
+    const comparisonRequired = pendingApproval > 0 && (!lastCompleted ||
+      stamp(baselineUpload?.uploaded_at) <= stamp(lastCompleted));
+
     const rows = [...byKey.values()].map((r) => {
       const um = String(r.um || "PZ").trim().toUpperCase();
       const comparable = um === "PZ" && r.counted && r.fisico !== null && r.gestionale !== null;
@@ -108,7 +130,7 @@ export async function GET(req: Request) {
       header: { id: header.id, label: header.label, date: header.inventory_date, operatore: header.operatore, pv: pv ? `${pv.code} - ${pv.name}` : "PV" },
       baseline: { check_id: baseline.id, timestamp: (baseline as any).checked_at },
       warnings: ["Anteprima provvisoria: usa l'ultimo confronto TeamSystem salvato e le ricontate successive. Non include modifiche all'inventario non registrate come riconta.", "Per KG, ML e altre unita non PZ il confronto economico resta sospeso fino alla verifica della conversione."],
-      summary: { total: rows.length, not_counted: rows.filter(r => !r.counted).length, not_comparable: rows.filter(r => !r.comparable).length, unpriced: rows.filter(r => r.difference !== null && r.difference !== 0 && r.value === null).length, recounts: laterRecounts.length, open_requests: (openRequests || []).length, shortage: Math.round(shortage * 100) / 100, surplus: Math.round(surplus * 100) / 100, net: Math.round((surplus - shortage) * 100) / 100 },
+      summary: { total: rows.length, not_counted: rows.filter(r => !r.counted).length, not_comparable: rows.filter(r => !r.comparable).length, unpriced: rows.filter(r => r.difference !== null && r.difference !== 0 && r.value === null).length, recounts: laterRecounts.length, open_requests: (openRequests || []).length, pending_approval: pendingApproval, comparison_required: comparisonRequired, shortage: Math.round(shortage * 100) / 100, surplus: Math.round(surplus * 100) / 100, net: Math.round((surplus - shortage) * 100) / 100 },
       rows,
     });
   } catch (e: unknown) {

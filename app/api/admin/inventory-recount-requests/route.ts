@@ -44,6 +44,39 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: false, error: "Seleziona una comparazione, non una riconta" }, { status: 400 });
     }
     await requirePvAccess(access, check.pv_id, "write");
+    const { data: newestCompare, error: newestError } = await supabaseAdmin
+      .from("stock_history_checks").select("id,checked_at,upload_id")
+      .eq("inventory_header_id", check.inventory_header_id).not("upload_id", "is", null)
+      .order("checked_at", { ascending: false }).limit(1);
+    if (newestError) throw new Error(newestError.message);
+    if (newestCompare?.[0]?.id !== checkId) return NextResponse.json({ ok: false,
+      error: "Seleziona l'ultimo confronto TeamSystem prima di richiedere nuove ricontate" }, { status: 409 });
+    const { data: upload, error: uploadError } = await supabaseAdmin
+      .from("stock_history_uploads").select("uploaded_at").eq("id", check.upload_id).single();
+    if (uploadError) throw new Error(uploadError.message);
+    const { data: completed, error: completedError } = await supabaseAdmin
+      .from("inventory_recount_requests").select("id,completed_at")
+      .eq("inventory_header_id", check.inventory_header_id).eq("status", "completed")
+      .order("completed_at", { ascending: false }).limit(1);
+    if (completedError) throw new Error(completedError.message);
+    if (completed?.length && new Date(String(upload?.uploaded_at)).getTime() <= new Date(String(completed[0].completed_at)).getTime()) {
+      return NextResponse.json({ ok: false,
+        error: "Dopo l'ultima riconta devi caricare un nuovo TeamSystem prima di richiederne un'altra" }, { status: 409 });
+    }
+    // Dopo l'approvazione un articolo non torna ricontabile nello stesso inventario.
+    const { data: requests, error: historyError } = await supabaseAdmin
+      .from("inventory_recount_requests").select("id")
+      .eq("inventory_header_id", check.inventory_header_id).eq("status", "completed");
+    if (historyError) throw new Error(historyError.message);
+    const previousIds = (requests || []).map(r => r.id);
+    for (let i=0;i<previousIds.length;i+=100) {
+      const { data: approved, error } = await supabaseAdmin.from("inventory_recount_request_items")
+        .select("item_id").in("request_id",previousIds.slice(i,i+100))
+        .in("item_id",itemIds).not("applied_at","is",null).limit(1);
+      if (error) throw new Error(error.message);
+      if (approved?.length) return NextResponse.json({ ok:false,
+        error:"Uno o più articoli sono già stati approvati in questo inventario" }, { status:409 });
+    }
 
     const { data: header, error: headerError } = await supabaseAdmin
       .from("inventories_headers").select("id, pv_id")

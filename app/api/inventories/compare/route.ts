@@ -59,6 +59,7 @@ async function saveCompareHistory(args: {
   gestionaleDescMap: Map<string, string>;
   compareLines: ReturnType<typeof buildCompareLines>;
   itemIdByCode: Map<string, string>;
+  isVerification: boolean;
 }) {
   let uploadId: string | null = null;
   let checkId: string | null = null;
@@ -132,7 +133,7 @@ async function saveCompareHistory(args: {
         subcategory_id: args.subcategoryId,
         inventory_date: args.inventoryDate,
         checked_by_username: args.username,
-        check_type: "initial",
+        check_type: args.isVerification ? "verification" : "initial",
         // Un inventario e completo solo quando tutti gli articoli del file
         // gestionale risultano effettivamente contati.
         scope_type: isComplete ? "complete" : "partial",
@@ -285,6 +286,20 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: "Sessione Rapida non corrispondente all'inventario" }, { status: 409 });
   }
 
+  // Comparazioni vietate sugli inventari chiusi.
+  const { data: closure, error: closureError } = await supabaseAdmin
+    .from("inventory_closures").select("inventory_header_id")
+    .eq("inventory_header_id", inventory_header_id).maybeSingle();
+  if (closureError) return NextResponse.json({ ok: false, error: closureError.message }, { status: 500 });
+  if (closure) return NextResponse.json({ ok: false, error: "Inventario chiuso" }, { status: 409 });
+
+  const { data: openRecounts, error: openRecountsError } = await supabaseAdmin
+    .from("inventory_recount_requests").select("id")
+    .eq("inventory_header_id", inventory_header_id)
+    .in("status", ["pending", "in_progress"]).limit(1);
+  if (openRecountsError) return NextResponse.json({ ok: false, error: openRecountsError.message }, { status: 500 });
+  if (openRecounts?.length) return NextResponse.json({ ok: false, error: "Riconta ancora aperta: attendi la conferma del PV prima di caricare TeamSystem" }, { status: 409 });
+
   // Le sessioni Rapide possono avere una categoria: non usare category_id === null.
   // Il caso categoria NULL, sessione NULL resta supportato come inventario storico.
   const isRapid = !!currentHeader.rapid_session_id || currentHeader.category_id === null;
@@ -372,6 +387,7 @@ export async function POST(req: Request) {
       items:items!left(
         code,
         description,
+        um,
         prezzo_vendita_eur,
         volume_ml_per_unit,
         category_id,
@@ -401,31 +417,40 @@ export async function POST(req: Request) {
     else q = q.is("subcategory_id", null);
   }
 
-  const { data: invRows, error: invErr } = await q;
-
-  if (invErr) {
-    return NextResponse.json({ ok: false, error: invErr.message }, { status: 500 });
+  // Legge tutte le righe: PostgREST puo' limitare implicitamente la prima pagina.
+  q=q.order("id",{ascending:true});
+  const invRows: any[] = [];
+  for (let offset=0;offset<100000;offset+=500) {
+    const { data, error } = await q.range(offset,offset+499);
+    if (error) return NextResponse.json({ ok:false,error:error.message },{status:500});
+    invRows.push(...(data || []));
+    if ((data || []).length<500) break;
+    if (offset+500>=100000) return NextResponse.json({ok:false,error:"Inventario troppo grande"},{status:409});
   }
 
-  let inventoryLines = ((invRows || []) as any[]).map((r: any) => ({
+  let inventoryLines = invRows.map((r: any) => ({
     item_id: String(r?.item_id ?? ""),
     code: r?.items?.code ?? "",
     description: r?.items?.description ?? "",
     qty: Number(r?.qty ?? 0),
     qty_gr: Number(r?.qty_gr ?? 0),
     qty_ml: Number(r?.qty_ml ?? 0),
+    um: String(r?.items?.um ?? "PZ"),
     prezzo_vendita_eur: r?.items?.prezzo_vendita_eur ?? null,
     volume_ml_per_unit: r?.items?.volume_ml_per_unit ?? null,
     category_name: r?.items?.categories?.name ?? null,
     subcategory_name: r?.items?.subcategories?.name ?? null,
   }));
 
-  const { data: allItems, error: allItemsErr } = await supabaseAdmin
-    .from("items")
-    .select("id, code, prezzo_vendita_eur");
-
-  if (allItemsErr) {
-    return NextResponse.json({ ok: false, error: allItemsErr.message }, { status: 500 });
+  const allItems: any[] = [];
+  for (let offset=0;offset<100000;offset+=500) {
+    const { data, error } = await supabaseAdmin.from("items")
+      .select("id, code, description, prezzo_vendita_eur, volume_ml_per_unit, um")
+      .order("id", {ascending:true}).range(offset,offset+499);
+    if (error) return NextResponse.json({ok:false,error:error.message},{status:500});
+    allItems.push(...(data || []));
+    if ((data || []).length<500) break;
+    if (offset+500>=100000) return NextResponse.json({ok:false,error:"Catalogo articoli troppo grande"},{status:409});
   }
 
   const priceMap = new Map<string, number>();
@@ -440,6 +465,59 @@ export async function POST(req: Request) {
     if (prezzo === null || prezzo === undefined || prezzo === "") continue;
 
     priceMap.set(code, Number(prezzo));
+  }
+
+  // L'ultimo risultato NON approvato di ciascun articolo sostituisce la quantità
+  // soltanto in memoria per questo confronto; 'inventories' resta invariato.
+  let isVerification = false;
+  const { data: completedRequests, error: completedError } = await supabaseAdmin
+    .from("inventory_recount_requests")
+    .select("id, completed_at")
+    .eq("inventory_header_id", inventory_header_id)
+    .eq("status", "completed")
+    .order("completed_at", { ascending: false }).limit(2000);
+  if (completedError) return NextResponse.json({ ok: false, error: completedError.message }, { status: 500 });
+  if ((completedRequests?.length ?? 0) === 2000) return NextResponse.json({ ok: false, error: "Troppe richieste riconta: contattare assistenza" }, { status: 409 });
+  if (completedRequests?.length) {
+    const requestIds = completedRequests.map(r => String(r.id));
+    const pendingRows: Array<{ request_id: string; item_id: string; qty_counted: number; qty_gr_counted: number; qty_ml_counted: number; counted_at: string }> = [];
+    for (let i = 0; i < requestIds.length; i += 100) {
+      for (let offset=0;offset<30000;offset+=500) {
+        const { data, error } = await supabaseAdmin.from("inventory_recount_request_items")
+          .select("request_id,item_id,qty_counted,qty_gr_counted,qty_ml_counted,counted_at")
+          .in("request_id", requestIds.slice(i, i + 100)).is("applied_at", null)
+          .order("counted_at",{ascending:false}).order("id",{ascending:false}).range(offset,offset+499);
+        if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+        pendingRows.push(...((data || []) as typeof pendingRows));
+        if ((data || []).length<500) break;
+        if (offset+500>=30000) return NextResponse.json({ok:false,error:"Troppe righe riconta da verificare"},{status:409});
+      }
+    }
+    const newest = new Map<string, typeof pendingRows[number]>();
+    pendingRows.sort((a,b) => String(b.counted_at || "").localeCompare(String(a.counted_at || "")) || String(b.request_id).localeCompare(String(a.request_id)));
+    for (const r of pendingRows) if (!newest.has(r.item_id)) newest.set(r.item_id, r);
+    const itemsById = new Map((allItems || []).map((r:any) => [String(r.id),r]));
+    isVerification = newest.size > 0;
+    for (const r of newest.values()) {
+      const item:any = itemsById.get(r.item_id);
+      if (!item) return NextResponse.json({ ok: false, error: `Articolo ricontato mancante in anagrafica: ${r.item_id}` }, { status: 409 });
+      const code = normCode(item.code);
+      const row = inventoryLines.find(x => normCode(x.code) === code);
+      if (row) {
+        row.qty = Number(r.qty_counted);
+        row.qty_gr = Number(r.qty_gr_counted);
+        row.qty_ml = Number(r.qty_ml_counted);
+      } else {
+        inventoryLines.push({
+          item_id: r.item_id, code, description: String(item.description || ""),
+          qty: Number(r.qty_counted), qty_gr: Number(r.qty_gr_counted), qty_ml: Number(r.qty_ml_counted),
+          um: String(item.um || "PZ"),
+          prezzo_vendita_eur: item.prezzo_vendita_eur ?? null,
+          volume_ml_per_unit: item.volume_ml_per_unit ?? null,
+          category_name: null, subcategory_name: null,
+        });
+      }
+    }
   }
 
   const normalizedInventoryLabel = currentHeaderLabel.toLowerCase().trim();
@@ -510,6 +588,7 @@ export async function POST(req: Request) {
       gestionaleDescMap,
       compareLines,
       itemIdByCode,
+      isVerification,
     });
   } catch (e: any) {
     console.error("[inventories/compare] storico non salvato", e);

@@ -658,6 +658,7 @@ export function buildCompareLines(
     description: string;
     qty: number;
     qty_ml?: number;
+    um?: string;
     prezzo_vendita_eur?: number | null;
     volume_ml_per_unit?: number | null;
     category_name?: string | null;
@@ -684,6 +685,7 @@ export function buildCompareLines(
       qtyMl: number;
       prezzo: number | null;
       mlPerUnit: number | null;
+      um: string;
       categoryName: string | null;
       subcategoryName: string | null;
     }
@@ -709,6 +711,7 @@ export function buildCompareLines(
       prezzo:
         l.prezzo_vendita_eur == null ? null : Number(l.prezzo_vendita_eur),
       mlPerUnit,
+      um: String(l.um || "PZ").trim().toUpperCase(),
       categoryName:
         (l as any).category_name != null
           ? String((l as any).category_name)
@@ -736,10 +739,10 @@ export function buildCompareLines(
     const foundInInventory = invMap.has(code);
     const foundInGestionale = gestionaleCodes.has(code);
 
-    const isMlItem =
-      inv?.mlPerUnit != null &&
-      Number.isFinite(inv.mlPerUnit) &&
-      inv.mlPerUnit > 0;
+    const isMlItem = Boolean(
+      (inv?.mlPerUnit != null && Number.isFinite(inv.mlPerUnit) && inv.mlPerUnit > 0) ||
+      ["ML", "L", "LT"].includes(inv?.um || "")
+    );
 
     const qtyInv = isMlItem
       ? Number(inv?.qtyMl ?? 0)
@@ -768,7 +771,7 @@ export function buildCompareLines(
       qtyGestionale: qtyGes,
       diff,
       prezzoVenditaEur: inv?.prezzo ?? opts?.priceMap?.get(code) ?? null,
-      volumeMlPerUnit: isMlItem ? inv?.mlPerUnit ?? null : null,
+      volumeMlPerUnit: isMlItem ? inv?.mlPerUnit ?? 1 : null,
       foundInInventory,
       foundInGestionale,
       categoryName: inv?.categoryName ?? null,

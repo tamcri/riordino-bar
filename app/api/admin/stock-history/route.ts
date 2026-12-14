@@ -49,9 +49,13 @@ export async function GET(req: Request) {
 
     const closuresQ = supabaseAdmin.from("inventory_closures")
       .select("inventory_header_id, closed_at, closed_by_username").eq("pv_id", pvId);
-    const [uploadsRes, checksRes, headersRes, closuresRes] = await Promise.all([uploadsQ, checksQ, headersQ, closuresQ]);
-    if (uploadsRes.error || checksRes.error || headersRes.error || closuresRes.error) {
-      throw new Error(uploadsRes.error?.message || checksRes.error?.message || headersRes.error?.message || closuresRes.error?.message || "Errore lettura storico");
+    let approvalsQ = supabaseAdmin.from("inventory_recount_approvals")
+      .select("id,inventory_header_id,approved_at,approved_by_username,items_count,check_id")
+      .eq("pv_id",pvId).order("approved_at",{ascending:false}).limit(150);
+    if (headerId) approvalsQ=approvalsQ.eq("inventory_header_id",headerId);
+    const [uploadsRes, checksRes, headersRes, closuresRes, approvalsRes] = await Promise.all([uploadsQ, checksQ, headersQ, closuresQ, approvalsQ]);
+    if (uploadsRes.error || checksRes.error || headersRes.error || closuresRes.error || approvalsRes.error) {
+      throw new Error(uploadsRes.error?.message || checksRes.error?.message || headersRes.error?.message || closuresRes.error?.message || approvalsRes.error?.message || "Errore lettura storico");
     }
     const headers = headersRes.data ?? [];
     const labels = new Map(headers.map((h: any) => [String(h.id), String(h.label || "Inventario senza nome")]));
@@ -67,14 +71,23 @@ export async function GET(req: Request) {
       label: labels.get(String(r.inventory_header_id)) || "Inventario", scope_type: r.scope_type,
       upload_id: r.upload_id ?? null,
     }));
-    const events = [...uploads, ...checks].sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)));
+    const visibleHeaderIds = new Set(headers.map(h=>String(h.id)));
+    const approvals = (approvalsRes.data ?? []).filter(r=> visibleHeaderIds.has(String(r.inventory_header_id))).map((r: any) => ({
+      id: r.id, kind: "approval" as const, type: "approval", timestamp: r.approved_at,
+      date: String(r.approved_at).slice(0,10), operator: r.approved_by_username,
+      header_id: r.inventory_header_id,
+      label: labels.get(String(r.inventory_header_id)) || "Inventario",
+      items_count: r.items_count,
+      check_id: r.check_id,
+    }));
+    const events = [...uploads, ...checks, ...approvals].sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)));
     return NextResponse.json({ ok: true, events, headers,
       closures: (closuresRes.data ?? []).map((r: any) => ({
         inventory_header_id: r.inventory_header_id,
         closed_at: r.closed_at,
         closed_by_username: r.closed_by_username,
       })),
-      limited: (uploadsRes.data?.length ?? 0) === 150 || (checksRes.data?.length ?? 0) === 150 || headers.length === 400 });
+      limited: (uploadsRes.data?.length ?? 0) === 150 || (checksRes.data?.length ?? 0) === 150 || (approvalsRes.data?.length ?? 0) === 150 || headers.length === 400 });
   } catch (e: any) {
     const message = e instanceof Error ? e.message : "Errore caricamento storico";
     const status = message === "FORBIDDEN" ? 403 : message === "UNAUTHORIZED" ? 401 : 500;

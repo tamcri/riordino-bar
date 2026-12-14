@@ -35,7 +35,7 @@ export async function POST(req: Request) {
       ids.add(row.item_id);
     }
     // La funzione SQL verifica nuovamente proprietario, quantità, sessione e articoli.
-    // Tutto (inventario + storico + stato richiesta) è salvato in una transazione.
+    // Registra quantità proposte e storico in una transazione; NON aggiorna inventario e PV-STOCK.
     const { data, error } = await supabaseAdmin.rpc("confirm_guided_inventory_recount", {
       p_request_id: body.request_id,
       p_pv_id: pvId,

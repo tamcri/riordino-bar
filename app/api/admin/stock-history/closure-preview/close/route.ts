@@ -40,6 +40,9 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: false, error: "Ci sono richieste di riconta aperte" }, { status: 409 });
     }
 
+    if ((snapshot.summary?.pending_approval ?? 0) > 0) {
+      return NextResponse.json({ ok: false, error: "Ricontate da approvare: carica TeamSystem e approva prima di chiudere" }, { status: 409 });
+    }
     // Gli ID sono parte della fotografia calcolata dall'API, non una seconda
     // lettura effettuata piu' tardi (che rischierebbe di non rappresentarla).
     if (!Array.isArray(snapshot.check_ids) || snapshot.check_ids.length > 1000 ||

@@ -23,7 +23,7 @@ type Preview = {
   closure?: { closed_by_username: string; closed_at: string };
   reason?: string;
   header?: { label: string | null; date: string; operatore: string | null; pv: string };
-  baseline?: { timestamp: string };
+  baseline?: { timestamp: string; check_id: string };
   warnings?: string[];
   summary?: {
     total: number;
@@ -32,6 +32,8 @@ type Preview = {
     unpriced: number;
     recounts: number;
     open_requests: number;
+    pending_approval?: number;
+    comparison_required?: boolean;
     shortage: number;
     surplus: number;
     net: number;
@@ -42,10 +44,12 @@ const number = (v: number | null) => v == null ? "—" : v.toLocaleString("it-IT
 const money = (v: number) => v.toLocaleString("it-IT", { style: "currency", currency: "EUR" });
 const date = (v: string) => new Date(v).toLocaleString("it-IT");
 
-export default function ClosurePreview({ headerId, onClosed }: { headerId: string; onClosed?: () => void }) {
+export default function ClosurePreview({ headerId, onClosed, onApproved }: { headerId: string; onClosed?: () => void; onApproved?: () => void }) {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [closing, setClosing] = useState(false);
+  const [approving, setApproving] = useState(false);
+  const [feedback, setFeedback] = useState("");
   const [pdfBusy, setPdfBusy] = useState<"synthetic" | "full" | null>(null);
   const [error, setError] = useState("");
   const [onlyDifferences, setOnlyDifferences] = useState(false);
@@ -55,6 +59,7 @@ export default function ClosurePreview({ headerId, onClosed }: { headerId: strin
     if (busy || closing) return;
     setBusy(true);
     setError("");
+    setFeedback("");
     setPreview(null);
     try {
       const params = new URLSearchParams({ inventory_header_id: headerId });
@@ -67,8 +72,34 @@ export default function ClosurePreview({ headerId, onClosed }: { headerId: strin
     } finally { setBusy(false); }
   }
 
+  async function approveInventory() {
+    if (!preview?.baseline?.check_id || !preview.summary?.pending_approval || preview.summary?.comparison_required || approving || busy) return;
+    if (!window.confirm("Approvi le quantità dell'ultima riconta dopo il nuovo confronto TeamSystem? Questa operazione aggiorna inventario e PV-STOCK.")) return;
+    setApproving(true); setError(""); setFeedback("");
+    try {
+      const response = await fetch("/api/admin/stock-history/approve-recounts", {
+        method: "POST", headers: { "content-type":"application/json" },
+        body: JSON.stringify({ inventory_header_id: headerId, check_id: preview.baseline.check_id }),
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result?.ok) throw new Error(result?.error || "Approvazione fallita");
+      setFeedback(`${result.result?.approved_items || 0} articoli approvati e applicati all'inventario.`);
+      const params = new URLSearchParams({inventory_header_id:headerId});
+      const res = await fetch(`/api/admin/stock-history/closure-preview?${params}`,{cache:"no-store"});
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.ok) throw new Error("Aggiornamento riuscito, ma impossibile ricaricare il riepilogo");
+      setPreview(json as Preview);
+      onApproved?.();
+    } catch (e:unknown) { setError(e instanceof Error ? e.message : "Errore approvazione"); }
+    finally { setApproving(false); }
+  }
+
   async function closeInventory() {
     if (!preview?.available || preview.closed || closing || !preview.summary) return;
+    if ((preview.summary.pending_approval ?? 0) > 0) {
+      setError("Approva prima le ricontate dopo il nuovo confronto TeamSystem.");
+      return;
+    }
     if (preview.summary.open_requests > 0) {
       setError("Completa o annulla prima tutte le richieste di riconta aperte.");
       return;
@@ -147,13 +178,24 @@ export default function ClosurePreview({ headerId, onClosed }: { headerId: strin
             {pdfBusy === "full" ? "Preparazione…" : "PDF completo"}
           </button>
         </>}
-        {preview?.available && !preview.closed && <button type="button" className="rounded-xl bg-emerald-800 px-4 py-2 text-sm text-white disabled:opacity-50" onClick={() => void closeInventory()} disabled={busy || closing || Boolean(pdfBusy) || (preview.summary?.open_requests ?? 0) > 0} title={(preview.summary?.open_requests ?? 0) > 0 ? "Ci sono ricontate aperte" : "Registra la chiusura definitiva"}>{closing ? "Chiusura in corso…" : "Chiudi inventario definitivamente"}</button>}
+        {preview?.available && !preview.closed && (preview.summary?.pending_approval ?? 0) > 0 &&
+          <button type="button" className="rounded-xl bg-blue-800 px-4 py-2 text-sm text-white disabled:opacity-50"
+            disabled={busy || approving || closing || Boolean(preview.summary?.comparison_required) || (preview.summary?.open_requests ?? 0)>0}
+            onClick={() => void approveInventory()}> {approving ? "Approvazione..." : "Approva aggiornamento inventario"} </button>}
+        {preview?.available && !preview.closed && <button type="button" className="rounded-xl bg-emerald-800 px-4 py-2 text-sm text-white disabled:opacity-50" onClick={() => void closeInventory()} disabled={busy || closing || Boolean(pdfBusy) || (preview.summary?.open_requests ?? 0) > 0 || (preview.summary?.pending_approval ?? 0) > 0} title={(preview.summary?.open_requests ?? 0) > 0 ? "Ci sono ricontate aperte" : "Registra la chiusura definitiva"}>{closing ? "Chiusura in corso…" : "Chiudi inventario definitivamente"}</button>}
         {preview && <button type="button" className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm text-slate-800 hover:bg-slate-100" onClick={closePreview} disabled={busy || Boolean(pdfBusy)}>{preview.closed ? "Chiudi report" : "Chiudi anteprima"}</button>}
         {!preview?.closed && <button type="button" className="rounded-xl bg-slate-900 px-4 py-2 text-sm text-white disabled:opacity-50" onClick={() => void load()} disabled={busy || closing || Boolean(pdfBusy)}>
           {busy ? "Calcolo in corso…" : preview ? "Ricalcola anteprima" : "Genera anteprima"}
         </button>}
       </div>
     </div>
+    {feedback && <p role="status" className="mt-3 text-sm text-green-800">{feedback}</p>}
+    {preview?.available && !preview.closed && (preview.summary?.pending_approval ?? 0)>0 &&
+       <p className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+         {preview.summary?.comparison_required
+           ? "Ricontate ricevute: carica un NUOVO file TeamSystem per questo inventario, poi torna qui per approvare."
+           : "Nuovo confronto disponibile. Verifica le differenze e premi Approva aggiornamento inventario. Puoi ancora richiedere altre ricontate prima di approvare."}
+       </p>}
     {error && <p role="alert" className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-700">{error}</p>}
     {preview?.available === false && <p className="mt-3 text-sm text-amber-900">{preview.reason}</p>}
     {preview?.available && summary && <div className="mt-4 space-y-3">
