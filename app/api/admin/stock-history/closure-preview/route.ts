@@ -49,17 +49,17 @@ export async function GET(req: Request) {
     }
 
     const { data: checks, error: cError } = await supabaseAdmin.from("stock_history_checks")
-      .select("id,upload_id,check_type,checked_at")
+      .select("id,upload_id,check_type,checked_at,cancelled_at")
       .eq("inventory_header_id", headerId).eq("pv_id", header.pv_id).order("checked_at", { ascending: true }).limit(1000);
     if (cError) throw new Error(cError.message);
     if ((checks || []).length === 1000) throw new Error("Troppi controlli per una singola anteprima: restringere il volume dello storico.");
     const sorted = [...(checks || [])].sort((a: any, b: any) =>
       stamp(a.checked_at) - stamp(b.checked_at) || String(a.id).localeCompare(String(b.id)));
-    const compares = sorted.filter((c: any) => !!c.upload_id && c.check_type !== "recount");
+    const compares = sorted.filter((c: any) => !c.cancelled_at && !!c.upload_id && c.check_type !== "recount");
     if (!compares.length) return NextResponse.json({ ok: true, available: false, reason: "Non esiste un confronto TeamSystem salvato per questo inventario." });
     const baseline = compares[compares.length - 1];
     const baselineStamp = stamp((baseline as any).checked_at);
-    const laterRecounts = sorted.filter((c: any) => c.check_type === "recount" && stamp(c.checked_at) >= baselineStamp);
+    const laterRecounts = sorted.filter((c: any) => !c.cancelled_at && c.check_type === "recount" && stamp(c.checked_at) >= baselineStamp);
     const baseRows = await allRows("stock_history_check_rows", String(baseline.id));
 
     const byKey = new Map<string, any>();
@@ -113,6 +113,38 @@ export async function GET(req: Request) {
     const comparisonRequired = pendingApproval > 0 && (!lastCompleted ||
       stamp(baselineUpload?.uploaded_at) <= stamp(lastCompleted));
 
+    // Storico append-only: ogni modifica ha una nuova revisione. Applichiamo
+    // soltanto la piu' recente rettifica di ciascun articolo, legata al baseline corrente.
+    const adjustments: Record<string, any>[] = [];
+    for (let offset=0;offset<15000;offset+=500) {
+      const {data,error} = await supabaseAdmin.from("inventory_quantity_adjustments")
+        .select("id,baseline_check_id,item_id,previous_teamsystem_qty,teamsystem_qty,reason,changed_by_username,changed_at")
+        .eq("inventory_header_id",headerId).order("id",{ascending:false}).range(offset,offset+499);
+      if (error) throw new Error(error.message);
+      const batch = (data || []) as Record<string,any>[];
+      adjustments.push(...batch);
+      if (batch.length < 500) break;
+      if (offset >= 14500) throw new Error("Troppe rettifiche: anteprima bloccata per evitare dati parziali");
+    }
+    const adjustmentsRevision = adjustments.length ? Number(adjustments[0].id) : 0;
+    const latestAdjustments = new Map<string, Record<string,any>>();
+    for (const adj of adjustments) {
+      if (String(adj.baseline_check_id) !== String(baseline.id)) continue;
+      const k = String(adj.item_id);
+      if (!latestAdjustments.has(k)) latestAdjustments.set(k,adj);
+    }
+    for (const entry of byKey.values()) {
+      const adj = latestAdjustments.get(String(entry.item_id || ""));
+      if (!adj) continue;
+      entry.original_gestionale = entry.gestionale;
+      entry.gestionale = finite(adj.teamsystem_qty);
+      entry.adjustment = {
+        id: Number(adj.id), reason:adj.reason,
+        changed_by_username:adj.changed_by_username, changed_at:adj.changed_at,
+      };
+    }
+    const previousBaselineCorrections = adjustments.filter(a => String(a.baseline_check_id) !== String(baseline.id)).length;
+
     const rows = [...byKey.values()].map((r) => {
       const um = String(r.um || "PZ").trim().toUpperCase();
       const comparable = um === "PZ" && r.counted && r.fisico !== null && r.gestionale !== null;
@@ -127,9 +159,10 @@ export async function GET(req: Request) {
     return NextResponse.json({
       ok: true, available: true, closed: false,
       check_ids: sorted.map((c: any) => c.id),
+      adjustments_revision: adjustmentsRevision,
       header: { id: header.id, label: header.label, date: header.inventory_date, operatore: header.operatore, pv: pv ? `${pv.code} - ${pv.name}` : "PV" },
       baseline: { check_id: baseline.id, timestamp: (baseline as any).checked_at },
-      warnings: ["Anteprima provvisoria: usa l'ultimo confronto TeamSystem salvato e le ricontate successive. Non include modifiche all'inventario non registrate come riconta.", "Per KG, ML e altre unita non PZ il confronto economico resta sospeso fino alla verifica della conversione."],
+      warnings: ["Anteprima provvisoria: usa l'ultimo confronto TeamSystem salvato e le ricontate successive. Le rettifiche sono applicate solo al confronto attivo.", "Per KG, ML e altre unita non PZ il confronto economico resta sospeso fino alla verifica della conversione.", ...(previousBaselineCorrections ? [`Esistono ${previousBaselineCorrections} rettifiche su precedenti confronti TeamSystem, NON applicate a quello attuale.`] : [])],
       summary: { total: rows.length, not_counted: rows.filter(r => !r.counted).length, not_comparable: rows.filter(r => !r.comparable).length, unpriced: rows.filter(r => r.difference !== null && r.difference !== 0 && r.value === null).length, recounts: laterRecounts.length, open_requests: (openRequests || []).length, pending_approval: pendingApproval, comparison_required: comparisonRequired, shortage: Math.round(shortage * 100) / 100, surplus: Math.round(surplus * 100) / 100, net: Math.round((surplus - shortage) * 100) / 100 },
       rows,
     });

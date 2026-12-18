@@ -32,10 +32,10 @@ export async function GET(req: Request) {
 
     // Per ogni sorgente sono letti gli ultimi 150 eventi; la UI segnala questo limite.
     let uploadsQ = supabaseAdmin.from("stock_history_uploads")
-      .select("id, pv_id, inventory_header_id, category_id, subcategory_id, reference_date, uploaded_at, uploaded_by_username, source_type, original_filename, row_count")
+      .select("id, pv_id, inventory_header_id, category_id, subcategory_id, reference_date, uploaded_at, uploaded_by_username, source_type, original_filename, row_count, cancelled_at, cancelled_by_username, cancellation_reason")
       .eq("pv_id", pvId).order("uploaded_at", { ascending: false }).limit(150);
     let checksQ = supabaseAdmin.from("stock_history_checks")
-      .select("id, pv_id, inventory_header_id, upload_id, category_id, subcategory_id, inventory_date, checked_at, checked_by_username, check_type, scope_type")
+      .select("id, pv_id, inventory_header_id, upload_id, category_id, subcategory_id, inventory_date, checked_at, checked_by_username, check_type, scope_type, cancelled_at, cancelled_by_username, cancellation_reason")
       .eq("pv_id", pvId).order("checked_at", { ascending: false }).limit(150);
     if (dateFrom) { uploadsQ = uploadsQ.gte("reference_date", dateFrom); checksQ = checksQ.gte("inventory_date", dateFrom); }
     if (dateTo) { uploadsQ = uploadsQ.lte("reference_date", dateTo); checksQ = checksQ.lte("inventory_date", dateTo); }
@@ -63,13 +63,13 @@ export async function GET(req: Request) {
       id: r.id, kind: "upload" as const, type: r.source_type, timestamp: r.uploaded_at,
       date: r.reference_date, operator: r.uploaded_by_username, header_id: r.inventory_header_id,
       label: labels.get(String(r.inventory_header_id)) || "Inventario", filename: r.original_filename,
-      row_count: r.row_count,
+      row_count: r.row_count, cancelled_at: r.cancelled_at, cancelled_by_username: r.cancelled_by_username, cancellation_reason: r.cancellation_reason,
     }));
     const checks = (checksRes.data ?? []).map((r: any) => ({
       id: r.id, kind: "check" as const, type: r.check_type, timestamp: r.checked_at,
       date: r.inventory_date, operator: r.checked_by_username, header_id: r.inventory_header_id,
       label: labels.get(String(r.inventory_header_id)) || "Inventario", scope_type: r.scope_type,
-      upload_id: r.upload_id ?? null,
+      upload_id: r.upload_id ?? null, cancelled_at: r.cancelled_at, cancelled_by_username: r.cancelled_by_username, cancellation_reason: r.cancellation_reason,
     }));
     const visibleHeaderIds = new Set(headers.map(h=>String(h.id)));
     const approvals = (approvalsRes.data ?? []).filter(r=> visibleHeaderIds.has(String(r.inventory_header_id))).map((r: any) => ({

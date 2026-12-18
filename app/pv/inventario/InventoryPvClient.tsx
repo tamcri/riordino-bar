@@ -40,12 +40,13 @@ type InventoryRowApi = {
 type MlInputMode = "fixed" | "mixed"; // fixed=PZ+ML aperti, mixed=solo Totale ML
 type InventoryMode = "rapid";
 
+// Data operativa italiana, indipendente dal fuso orario del dispositivo.
 function todayISO() {
-  const d = new Date();
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Rome", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date());
+  const part = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
 }
 
 function isIsoDate(s: string) {
@@ -262,6 +263,14 @@ type ImportPreviewResult = {
   error?: string;
 };
 
+function confirmNonTodayInventoryDate(date: string): boolean {
+  if (date === todayISO()) return true;
+  return window.confirm(
+    `La data inventario (${date}) e' diversa da oggi (${todayISO()}).\n\n` +
+    `Vuoi davvero salvare un inventario con questa data?`
+  );
+}
+
 export default function InventoryPvClient() {
   // ✅ tempo chiusura rapida dopo ultimo tap (multi tap: +10 +1 +1 +1…)
   const RAPID_AUTO_CLOSE_MS = 2000;
@@ -380,14 +389,36 @@ const [categoryNote, setCategoryNote] = useState("");
       const reopeningFromUrl = searchParams?.get("reopen") === "1";
       if (reopeningFromUrl) return;
 
-      if (isUuid(st.rapidSessionId || "")) {
-        setRapidSessionId(st.rapidSessionId!);
-      }
+
       if (st.pvId) {
         setPvId(st.pvId);
       }
-      if (st.inventoryDate && isIsoDate(st.inventoryDate)) {
-        setInventoryDate(st.inventoryDate);
+      // Non ripristinare silenziosamente una data vecchia. La bozza resta
+      // nel browser e puo' essere ripresa soltanto con conferma esplicita.
+      const storedDate = st.inventoryDate && isIsoDate(st.inventoryDate) ? st.inventoryDate : "";
+      const currentDate = todayISO();
+      // Chiedi di riprendere solo una vera bozza, non un'intestazione
+      // rimasta memorizzata dopo una sessione gia' terminata.
+      let hasSavedDraft = false;
+      try {
+        if (st.pvId && isUuid(st.rapidSessionId || "") && storedDate) {
+          hasSavedDraft = !!localStorage.getItem(
+            `inv_draft_admin:${st.pvId}:RAPID:${st.rapidSessionId}:${storedDate}`
+          );
+        }
+      } catch { /* storage non disponibile */ }
+      const resumePreviousDay = hasSavedDraft && storedDate !== currentDate &&
+        window.confirm(
+          `Esiste una sessione del ${storedDate}.\n\n` +
+          `OK: riprendi l'inventario iniziato quel giorno.\n` +
+          `Annulla: crea un nuovo inventario con data ${currentDate}.`
+        );
+      setInventoryDate(resumePreviousDay ? storedDate : currentDate);
+      // Una nuova giornata deve usare una nuova sessione, senza riutilizzare
+      // l'UUID del vecchio inventario. La vecchia bozza non viene cancellata.
+      if ((storedDate === currentDate || resumePreviousDay) &&
+          isUuid(st.rapidSessionId || "")) {
+        setRapidSessionId(st.rapidSessionId!);
       }
       if (typeof st.operatore === "string") {
         setOperatore(st.operatore);
@@ -571,7 +602,7 @@ useEffect(() => {
       subcategoryId: isReopen ? nextSub : undefined,
     };
     if (pv) setPvId(pv);
-    if (date && isIsoDate(date)) setInventoryDate(date);
+    if (isReopen && date && isIsoDate(date)) setInventoryDate(date);
     if (op) setOperatore(op);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
@@ -1826,9 +1857,11 @@ return computed > 0 || total > 0;
     // Ogni inventario concluso (anche tramite import Excel) deve avere una
     // sessione diversa. Salviamo PRIMA nello storage: l'effect che sincronizza
     // rapidSessionId non deve ripristinare per errore la sessione precedente.
+    const newInventoryDate = todayISO();
+    setInventoryDate(newInventoryDate);
     const nextSessionId = newRapidSessionId();
-    if (pvId && isIsoDate(inventoryDate)) {
-      writeRapidSessionToStorage(pvId, inventoryDate, nextSessionId);
+    if (pvId) {
+      writeRapidSessionToStorage(pvId, newInventoryDate, nextSessionId);
     }
     rapidSessionFromUrlRef.current = false;
     reopenModeRef.current = false;
@@ -1840,43 +1873,6 @@ return computed > 0 || total > 0;
     }
   }
 
-
-  async function handleDownloadTemplate() {
-    try {
-      const label = String(categoryNote || "").trim();
-
-      if (!label) {
-        alert("Inserisci prima il nome categoria/label inventario.");
-        return;
-      }
-
-      const res = await fetch(
-        `/api/inventories/export-template?label=${encodeURIComponent(label)}`,
-        { cache: "no-store" }
-      );
-
-      if (!res.ok) {
-        const err = await res.json().catch(() => null);
-        throw new Error(err?.error || "Errore download modello Excel");
-      }
-
-      const blob = await res.blob();
-      const disposition = res.headers.get("Content-Disposition") || "";
-      const match = disposition.match(/filename="?([^";]+)"?/i);
-      const fileName = match?.[1] || `inventario_${label.toLowerCase().replace(/\s+/g, "_")}.xlsx`;
-
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = fileName;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.URL.revokeObjectURL(url);
-    } catch (e: any) {
-      alert(e?.message || "Errore download modello Excel");
-    }
-  }
 
   async function handleImportPreview() {
     if (!importFile) {
@@ -1924,6 +1920,7 @@ return computed > 0 || total > 0;
       setImportError("Data inventario non valida (YYYY-MM-DD).");
       return;
     }
+    if (!reopenModeRef.current && !confirmNonTodayInventoryDate(dateToUse)) return;
 
     if (!pvId) {
       setImportError("PV mancante.");
@@ -2035,6 +2032,7 @@ return computed > 0 || total > 0;
       setError("Data inventario non valida (YYYY-MM-DD).");
       return;
     }
+    if (!reopenModeRef.current && !confirmNonTodayInventoryDate(dateToUse)) return;
 
     setSaving(true);
     setMsg(null);
@@ -2133,13 +2131,13 @@ console.log(
 
       if (!res.ok || !json?.ok) throw new Error(json?.error || "Salvataggio fallito");
 
-      setMsg(mode === "continue" ? `Salvato. Puoi continuare. — righe: ${json.saved}` : `Salvataggio OK — righe: ${json.saved}`);
-
-      if (mode === "close") {
-        resetAfterClose();
-      } else {
-        persistDraft();
-      }
+      // Entrambi i pulsanti liberano la pagina dopo il salvataggio riuscito.
+      // "continue" conserva pero' la modalita' di salvataggio nel database:
+      // l'inventario potra' essere ripreso dallo Storico Inventari.
+      resetAfterClose();
+      setMsg(mode === "continue"
+        ? `Inventario salvato (${json.saved} righe). Puoi iniziarne un altro o riprendere questo dallo Storico Inventari.`
+        : `Salvataggio OK — righe: ${json.saved}`);
     } catch (e: any) {
       setError(e?.message || "Errore salvataggio");
     } finally {
@@ -2368,6 +2366,11 @@ console.log(
         <div>
           <label className="block text-sm font-medium mb-2">Data inventario</label>
           <input type="date" className="w-full rounded-xl border p-3 bg-white" value={inventoryDate} onChange={(e) => setInventoryDate(e.target.value)} />
+          {inventoryDate !== todayISO() && !reopenModeRef.current && (
+            <p className="mt-1 text-sm font-medium text-amber-700">
+              Attenzione: la data selezionata e' diversa da oggi ({todayISO()}).
+            </p>
+          )}
         </div>
       </div>
 
@@ -2425,11 +2428,11 @@ console.log(
   <button
     type="button"
     className="rounded-xl border px-4 py-2 text-sm hover:bg-gray-50 w-full disabled:opacity-60"
-    disabled={saving || !categoryNote.trim()}
-    onClick={handleDownloadTemplate}
-    title="Scarica il modello Excel per la categoria/label indicata"
+    disabled={!canSave || saving}
+    onClick={() => save("continue")}
+    title="Salva i dati inseriti senza chiudere l'inventario"
   >
-    Scarica modello Excel
+    {saving ? "Salvo..." : "Salva e continua"}
   </button>
 
   <button

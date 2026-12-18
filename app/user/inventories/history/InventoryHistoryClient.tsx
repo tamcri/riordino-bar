@@ -513,6 +513,28 @@ export default function InventoryHistoryClient() {
       return;
     }
 
+    const targetHeaderId = getInventoryHeaderId(compareTarget);
+    if (!targetHeaderId) {
+      setCompareError("ID inventario mancante. Aggiorna la pagina e riprova.");
+      return;
+    }
+
+    const targetDescription = [
+      `${compareTarget.pv_code} — ${compareTarget.pv_name}`,
+      compareTarget.label || compareTarget.category_name,
+      compareTarget.subcategory_name,
+    ].filter(Boolean).join(" — ");
+    const confirmed = window.confirm(
+      `Confermi questa comparazione?\n\n` +
+      `Inventario: ${targetDescription}\n` +
+      `Data inventario: ${formatDateIT(compareTarget.inventory_date)}\n` +
+      `ID inventario: ${targetHeaderId}\n` +
+      `File TeamSystem: ${compareFile.name}\n\n` +
+      `ATTENZIONE: il confronto verra salvato nello storico. ` +
+      `Verifica che il file appartenga alla categoria e all'inventario indicati.`
+    );
+    if (!confirmed) return;
+
     setCompareLoading(true);
     setCompareError(null);
     setCompareMsg(null);
@@ -1147,6 +1169,34 @@ export default function InventoryHistoryClient() {
                     </>
                   )}
 
+                  {me.role === "punto_vendita" && (
+                    <button
+                      className={`text-left rounded-lg px-3 py-2 hover:bg-gray-50 text-sm ${!canReopen ? "opacity-50" : ""}`}
+                      onClick={() => {
+                        setActionsOpenKey(null);
+                        setMenuPos(null);
+
+                        if (!canReopen) {
+                          alert("Non puoi riprendere questo inventario: risulta creato da un altro utente.");
+                          return;
+                        }
+
+                        // Senza sessione non possiamo garantire di caricare e salvare
+                        // proprio lo stesso inventario. Non creare sessioni nuove.
+                        if (isRapid && !isUuid(rs)) {
+                          alert("Impossibile riprendere in sicurezza questo inventario: manca l'ID della sessione originale. Contatta l'Admin.");
+                          return;
+                        }
+
+                        router.push(buildReopenUrl(g, me.role, "edit"));
+                      }}
+                      role="menuitem"
+                      title={!canReopen ? "Inventario creato da un altro utente" : "Riprendi il conteggio salvato"}
+                    >
+                      Riprendi inventario
+                    </button>
+                  )}
+
                   <button
                     className="text-left rounded-lg px-3 py-2 hover:bg-gray-50 text-sm"
                     onClick={() => {
@@ -1335,8 +1385,16 @@ export default function InventoryHistoryClient() {
               <div>
                 <div className="text-lg font-semibold">Compara inventario</div>
                 <div className="text-sm text-gray-600 mt-1">
-                  {formatDateIT(compareTarget.inventory_date)} — {compareTarget.pv_code} — {compareTarget.category_name}
+                  {formatDateIT(compareTarget.inventory_date)} — {compareTarget.pv_code} — {compareTarget.pv_name} — {compareTarget.category_name}
                   {compareTarget.subcategory_name ? ` — ${compareTarget.subcategory_name}` : ""}
+                </div>
+                {compareTarget.label && (
+                  <div className="text-sm font-semibold text-slate-800 mt-1">
+                    Inventario: {compareTarget.label}
+                  </div>
+                )}
+                <div className="text-xs text-gray-500 mt-1 break-all">
+                  ID inventario: {getInventoryHeaderId(compareTarget) || "non disponibile"}
                 </div>
               </div>
 
@@ -1356,6 +1414,9 @@ export default function InventoryHistoryClient() {
                 )}
               </div>
 
+              <p className="text-xs text-amber-800 rounded-lg bg-amber-50 border border-amber-200 p-3">
+                Prima di procedere controlla PV, inventario, categoria e nome del file: il caricamento verra registrato nello storico.
+              </p>
               {compareError && <p className="text-sm text-red-600">{compareError}</p>}
               {compareMsg && <p className="text-sm text-green-700">{compareMsg}</p>}
 

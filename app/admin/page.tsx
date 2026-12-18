@@ -62,8 +62,8 @@ export default function AdminPage() {
   const [tlDateFrom, setTlDateFrom] = useState<string>("");
   const [tlDateTo, setTlDateTo] = useState<string>(todayISO());
   const [tlMsg, setTlMsg] = useState<string | null>(null);
-  const [tlLoading, setTlLoading] = useState(false);
-  const [tlPdfLoading, setTlPdfLoading] = useState(false);
+  const [tlAdvancedLoading, setTlAdvancedLoading] = useState(false);
+  const [tlOnlyAnomalies, setTlOnlyAnomalies] = useState(false);
 
   const [orderAlertCount, setOrderAlertCount] = useState(0);
   const [orderAlertLoading, setOrderAlertLoading] = useState(true);
@@ -249,78 +249,51 @@ export default function AdminPage() {
     }
   }
 
-  async function downloadTimelineExcel() {
+  async function downloadTimelineInventoryExcel() {
     setTlMsg(null);
-
     if (!tlPvId) return setTlMsg("Seleziona un PV.");
+    if (!tlCategoryId || tlCategoryId === "__NULL__")
+      return setTlMsg("Per lo storico inventariale scegli una categoria specifica.");
     if (!tlDateFrom || !tlDateTo) return setTlMsg("Imposta Data da e Data a.");
-
-    setTlLoading(true);
+    if (tlDateFrom > tlDateTo) return setTlMsg("La data iniziale deve precedere quella finale.");
+    setTlAdvancedLoading(true);
     try {
-      const params = new URLSearchParams();
-      params.set("pv_id", tlPvId);
-      params.set("category_id", tlCategoryId);
-      params.set("date_from", tlDateFrom);
-      params.set("date_to", tlDateTo);
-
-      const res = await fetch(`/api/admin/timeline/excel?${params.toString()}`, { method: "GET" });
+      const params = new URLSearchParams({
+        pv_id: tlPvId,
+        category_id: tlCategoryId,
+        date_from: tlDateFrom,
+        date_to: tlDateTo,
+        only_anomalies: tlOnlyAnomalies ? "true" : "false",
+      });
+      const res = await fetch(`/api/admin/inventory-history-excel?${params}`, { cache: "no-store" });
       if (!res.ok) {
-        const j = await res.json().catch(() => null);
-        throw new Error(j?.error || "Errore generazione Excel timeline");
+        const body = await res.json().catch(() => null);
+        throw new Error(body?.error || "Errore esportazione storico inventari");
       }
-
       const blob = await res.blob();
+      if (!blob.size) throw new Error("Il file Excel ricevuto è vuoto.");
       const url = window.URL.createObjectURL(blob);
-
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `timeline_giacenze_${tlDateFrom}_${tlDateTo}.xlsx`;
-      a.click();
-
-      window.URL.revokeObjectURL(url);
-      setTlMsg("Download Excel avviato.");
-    } catch (e: any) {
-      setTlMsg(e?.message || "Errore");
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `storico_inventari_${tlDateFrom}_${tlDateTo}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => window.URL.revokeObjectURL(url), 30000);
+      setTlMsg("Download dello storico inventariale avviato.");
+    } catch (error: unknown) {
+      setTlMsg(error instanceof Error ? error.message : "Errore esportazione");
     } finally {
-      setTlLoading(false);
+      setTlAdvancedLoading(false);
     }
   }
 
-  async function downloadTimelinePivotPdf() {
-    setTlMsg(null);
-
-    if (!tlPvId) return setTlMsg("Seleziona un PV.");
-    if (!tlDateFrom || !tlDateTo) return setTlMsg("Imposta Data da e Data a.");
-
-    setTlPdfLoading(true);
-    try {
-      const params = new URLSearchParams();
-      params.set("pv_id", tlPvId);
-      params.set("category_id", tlCategoryId);
-      params.set("date_from", tlDateFrom);
-      params.set("date_to", tlDateTo);
-
-      const res = await fetch(`/api/admin/timeline/pivot-pdf?${params.toString()}`, { method: "GET" });
-      if (!res.ok) {
-        const j = await res.json().catch(() => null);
-        throw new Error(j?.error || "Errore generazione PDF pivot");
-      }
-
-      const blob = await res.blob();
-      const url = window.URL.createObjectURL(blob);
-
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `timeline_pivot_${tlDateFrom}_${tlDateTo}.pdf`;
-      a.click();
-
-      window.URL.revokeObjectURL(url);
-      setTlMsg("Download PDF avviato.");
-    } catch (e: any) {
-      setTlMsg(e?.message || "Errore");
-    } finally {
-      setTlPdfLoading(false);
-    }
+  function setTimelineLastDays(days: number) {
+    const now = new Date();
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1));
+    const dateLocal = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    setTlDateFrom(dateLocal(start));
+    setTlDateTo(dateLocal(now));
   }
 
   return (
@@ -519,7 +492,7 @@ export default function AdminPage() {
             <section className="rounded-2xl border bg-white p-4">
               <h2 className="text-lg font-semibold">Timeline Giacenze</h2>
               <p className="text-sm text-gray-600 mt-1">
-                Excel multi-foglio per categoria (come storico inventario) + PDF pivot (multi-pagina).
+                Storico Excel degli inventari definitivi e PDF pivot delle giacenze.
               </p>
 
               <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -565,27 +538,27 @@ export default function AdminPage() {
                 </div>
               </div>
 
-              <div className="mt-4 flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  className="rounded-xl bg-slate-900 text-white px-4 py-2 disabled:opacity-60"
-                  disabled={tlLoading}
-                  onClick={downloadTimelineExcel}
-                >
-                  {tlLoading ? "Genero..." : "Scarica Excel Timeline"}
-                </button>
-
-                <button
-                  type="button"
-                  className="rounded-xl border bg-white px-4 py-2 hover:bg-gray-50 disabled:opacity-60"
-                  disabled={tlPdfLoading}
-                  onClick={downloadTimelinePivotPdf}
-                >
-                  {tlPdfLoading ? "Genero..." : "Scarica PDF Pivot"}
-                </button>
-
-                {tlMsg && <div className="text-sm text-gray-700">{tlMsg}</div>}
+              <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+                <span className="text-gray-600">Periodo rapido:</span>
+                {[30, 60, 90].map(days => (
+                  <button key={days} type="button" className="rounded-lg border bg-white px-3 py-1.5 hover:bg-gray-50" onClick={() => setTimelineLastDays(days)}>
+                    Ultimi {days} giorni
+                  </button>
+                ))}
               </div>
+              <div className="mt-3 rounded-xl border border-blue-100 bg-blue-50/50 p-3">
+                <p className="text-sm font-semibold text-slate-800">Storico inventariale dettagliato</p>
+                <p className="mt-1 text-xs text-gray-600">Excel degli inventari chiusi definitivamente: Fisico, TeamSystem, differenze e valori in euro, con rettifiche già applicate.</p>
+                <label className="mt-3 flex items-center gap-2 text-sm text-gray-800">
+                  <input type="checkbox" checked={tlOnlyAnomalies} onChange={(e) => setTlOnlyAnomalies(e.target.checked)} />
+                  Mostra solo articoli con differenze nel periodo
+                </label>
+                <button type="button" className="mt-3 rounded-xl bg-blue-800 px-4 py-2 text-sm text-white disabled:opacity-60" disabled={tlAdvancedLoading} onClick={() => void downloadTimelineInventoryExcel()}>
+                  {tlAdvancedLoading ? "Genero storico..." : "Scarica Excel Storico Inventari"}
+                </button>
+              </div>
+
+              {tlMsg && <div className="mt-3 text-sm text-gray-700">{tlMsg}</div>}
             </section>
 
             <section className="rounded-2xl border bg-white p-4">

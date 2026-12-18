@@ -34,18 +34,20 @@ export async function POST(req: Request) {
     // TeamSystem: non da un inventario iniziale né da una precedente riconta.
     const { data: check, error: checkError } = await supabaseAdmin
       .from("stock_history_checks")
-      .select("id, pv_id, inventory_header_id, upload_id, check_type")
+      .select("id, pv_id, inventory_header_id, upload_id, check_type, cancelled_at")
       .eq("id", checkId).maybeSingle();
     if (checkError) throw new Error(checkError.message);
     if (!check?.id || !isUuid(check.inventory_header_id) || !isUuid(check.pv_id) || !isUuid(check.upload_id)) {
       return NextResponse.json({ ok: false, error: "Comparazione non valida o non associata a un inventario" }, { status: 400 });
     }
+    if (check.cancelled_at) return NextResponse.json({ok:false,error:"Confronto annullato"},{status:409});
     if (check.check_type === "recount") {
       return NextResponse.json({ ok: false, error: "Seleziona una comparazione, non una riconta" }, { status: 400 });
     }
     await requirePvAccess(access, check.pv_id, "write");
     const { data: newestCompare, error: newestError } = await supabaseAdmin
       .from("stock_history_checks").select("id,checked_at,upload_id")
+      .is("cancelled_at",null)
       .eq("inventory_header_id", check.inventory_header_id).not("upload_id", "is", null)
       .order("checked_at", { ascending: false }).limit(1);
     if (newestError) throw new Error(newestError.message);

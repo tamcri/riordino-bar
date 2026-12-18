@@ -520,47 +520,15 @@ export async function POST(req: Request) {
     }
   }
 
-  const normalizedInventoryLabel = currentHeaderLabel.toLowerCase().trim();
-  const normalizedCategoryName = String(categoryName || "").toLowerCase().trim();
-
-  const isTabacchi =
-    normalizedInventoryLabel.includes("tabacc") ||
-    normalizedCategoryName.includes("tabacc");
-
-  const isGrattaEVinci =
-    normalizedInventoryLabel.includes("gratta e vinci") ||
-    normalizedInventoryLabel.includes("gratta&vinci") ||
-    normalizedInventoryLabel.includes("grattaevinci") ||
-    normalizedCategoryName.includes("gratta e vinci") ||
-    normalizedCategoryName.includes("gratta&vinci") ||
-    normalizedCategoryName.includes("grattaevinci");
-
-  const isFullCompareCategory = isTabacchi || isGrattaEVinci;
-
-  // In rapido, per Tabacchi e Gratta e Vinci il confronto deve essere bidirezionale:
-  // - articoli presenti solo nel gestionale
-  // - articoli presenti solo nell'inventario
-  // Per le altre modalità manteniamo il comportamento precedente.
-  if (isRapid && !isFullCompareCategory) {
-    const gestionaleCodes = new Set(Array.from(gestionaleMap.keys()).map(normCode));
-
-    inventoryLines = inventoryLines.filter((l) => {
-      const codeNorm = normCode(l.code);
-      if (!codeNorm) return false;
-      return gestionaleCodes.has(codeNorm);
-    });
-  }
-
-  const compareLines = isFullCompareCategory
-    ? buildCompareLines(inventoryLines, gestionaleMap, {
-        descMap: gestionaleDescMap,
-        priceMap,
-      })
-    : buildCompareLines(inventoryLines, gestionaleMap, {
-        onlyInventory: true,
-        descMap: gestionaleDescMap,
-        priceMap,
-      });
+  // Confronto bidirezionale per tutte le categorie e per gli inventari rapidi:
+  // - articoli presenti soltanto nell'inventario (TeamSystem = 0);
+  // - articoli presenti soltanto in TeamSystem (fisico non contato).
+  // Non filtrare le righe dell'inventario in base al gestionale: un articolo
+  // contato ma assente dal file deve rimanere visibile nel confronto.
+  const compareLines = buildCompareLines(inventoryLines, gestionaleMap, {
+    descMap: gestionaleDescMap,
+    priceMap,
+  });
 
   const xlsx = await buildInventoryCompareXlsx(
     {

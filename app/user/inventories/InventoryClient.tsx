@@ -43,12 +43,13 @@ type ReopenActionMode = "edit" | "recount";
 
 const INVENTORY_MODE_LS_KEY = "inv_mode_admin"; // (best effort) ricordiamo l'ultima scelta nel browser
 
+// Data operativa italiana, indipendente dal fuso orario del dispositivo.
 function todayISO() {
-  const d = new Date();
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Rome", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date());
+  const part = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
 }
 
 function isIsoDate(s: string) {
@@ -218,6 +219,14 @@ type DraftAdmin = {
   addQtyMap?: Record<string, string>;
 };
 
+function confirmNonTodayInventoryDate(date: string): boolean {
+  if (date === todayISO()) return true;
+  return window.confirm(
+    `La data inventario (${date}) e' diversa da oggi (${todayISO()}).\n\n` +
+    `Vuoi davvero salvare un inventario con questa data?`
+  );
+}
+
 export default function InventoryClient() {
   // ✅ tempo chiusura rapida dopo ultimo tap (multi tap: +10 +1 +1 +1…)
   const RAPID_AUTO_CLOSE_MS = 2000;
@@ -345,12 +354,38 @@ export default function InventoryClient() {
         skipNextPvResetRef.current = true;
         setPvId(st.pvId);
       }
-      if (st.inventoryDate && isIsoDate(st.inventoryDate)) setInventoryDate(st.inventoryDate);
+      // Non ripristinare silenziosamente una data vecchia. La bozza resta
+      // nel browser e puo' essere ripresa soltanto con conferma esplicita.
+      const storedDate = st.inventoryDate && isIsoDate(st.inventoryDate) ? st.inventoryDate : "";
+      const currentDate = todayISO();
+      // Chiedi di riprendere solo una vera bozza, non un'intestazione
+      // rimasta memorizzata dopo una sessione gia' terminata.
+      let hasSavedDraft = false;
+      try {
+        if (st.pvId && isUuid(st.rapidSessionId || "") && storedDate) {
+          hasSavedDraft = !!localStorage.getItem(
+            `inv_draft_admin:${st.pvId}:RAPID:${st.rapidSessionId}:${storedDate}`
+          );
+        }
+      } catch { /* storage non disponibile */ }
+      const resumePreviousDay = hasSavedDraft && storedDate !== currentDate &&
+        window.confirm(
+          `Esiste una sessione del ${storedDate}.\n\n` +
+          `OK: riprendi l'inventario iniziato quel giorno.\n` +
+          `Annulla: crea un nuovo inventario con data ${currentDate}.`
+        );
+      setInventoryDate(resumePreviousDay ? storedDate : currentDate);
+      // Una nuova giornata deve usare una nuova sessione, senza riutilizzare
+      // l'UUID del vecchio inventario. La vecchia bozza non viene cancellata.
+      if ((storedDate === currentDate || resumePreviousDay) &&
+          isUuid(st.rapidSessionId || "")) {
+        setRapidSessionId(st.rapidSessionId!);
+      }
       if (typeof st.operatore === "string") setOperatore(st.operatore);
       if (typeof st.categoryNote === "string") setCategoryNote(st.categoryNote);
       if (isUuid(st.categoryId || "")) setCategoryId(st.categoryId!);
       if (isUuid(st.subcategoryId || "")) setSubcategoryId(st.subcategoryId!);
-      if (isUuid(st.rapidSessionId || "")) setRapidSessionId(st.rapidSessionId!);
+
     } finally { setDidRestoreHeader(true); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -571,7 +606,7 @@ useEffect(() => {
       skipNextPvResetRef.current = true;
       setPvId(pv);
     }
-    if (date && isIsoDate(date)) setInventoryDate(date);
+    if (isReopen && date && isIsoDate(date)) setInventoryDate(date);
     if (op) setOperatore(op);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
@@ -1939,9 +1974,11 @@ useEffect(() => {
     });
 
     // ✅ nuova sessione Rapido (così riparti davvero da zero)
+    const newInventoryDate = todayISO();
+    setInventoryDate(newInventoryDate);
     const nextSession = newRapidSessionId();
     setRapidSessionId(nextSession);
-    if (pvId && isIsoDate(inventoryDate)) writeRapidSessionToStorage(pvId, inventoryDate, nextSession);
+    if (pvId) writeRapidSessionToStorage(pvId, newInventoryDate, nextSession);
 
     // ✅ sblocco prefill/draft
     lastPrefillKeyRef.current = "";
@@ -1966,6 +2003,7 @@ useEffect(() => {
       setError("Data inventario non valida (YYYY-MM-DD).");
       return;
     }
+    if (!reopenModeRef.current && !confirmNonTodayInventoryDate(dateToUse)) return;
 
     setSaving(true);
     setMsg(null);
@@ -2328,6 +2366,11 @@ useEffect(() => {
         <div>
           <label className="block text-sm font-medium mb-2">Data inventario</label>
           <input type="date" className="w-full rounded-xl border p-3 bg-white" value={inventoryDate} onChange={(e) => setInventoryDate(e.target.value)} />
+          {inventoryDate !== todayISO() && !reopenModeRef.current && (
+            <p className="mt-1 text-sm font-medium text-amber-700">
+              Attenzione: la data selezionata e' diversa da oggi ({todayISO()}).
+            </p>
+          )}
         </div>
       </div>
 

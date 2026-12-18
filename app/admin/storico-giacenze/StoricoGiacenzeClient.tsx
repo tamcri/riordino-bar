@@ -22,6 +22,9 @@ type Event = {
   items_count?: number;
   scope_type?: string;
   upload_id?: string | null;
+  cancelled_at?: string | null;
+  cancelled_by_username?: string | null;
+  cancellation_reason?: string | null;
 };
 type InventoryGroup = {
   key: string;
@@ -110,6 +113,8 @@ export default function StoricoGiacenzeClient() {
   const [query, setQuery] = useState("");
   const [error, setError] = useState("");
   const [detailError, setDetailError] = useState("");
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [cancelFeedback, setCancelFeedback] = useState("");
   const [timeline, setTimeline] = useState<TimelineDetail | null>(null);
   const [timelineLoading, setTimelineLoading] = useState(false);
   const [timelineError, setTimelineError] = useState("");
@@ -252,6 +257,23 @@ export default function StoricoGiacenzeClient() {
     finally { setDetailBusy(false); }
   }
 
+  async function cancelCompare() {
+    if (!selected || selected.kind !== "check" || !selected.upload_id || selected.cancelled_at || cancelBusy) return;
+    const reason = window.prompt(`Motivo dell'annullamento del confronto ${selected.label} (${formatTime(selected.timestamp)}):`);
+    if (reason === null) return;
+    if (reason.trim().length < 8) { setDetailError("Inserisci una motivazione di almeno 8 caratteri."); return; }
+    if (!window.confirm("Confermi l'annullamento? Il confronto resterà nello storico, ma sarà escluso dalle verifiche operative.")) return;
+    setCancelBusy(true);setDetailError("");setCancelFeedback("");
+    try {
+      const res = await fetch("/api/admin/stock-history/cancel-compare", {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({check_id:selected.id,reason:reason.trim()})});
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.ok) throw new Error(json?.error || "Annullamento fallito");
+      setSelected(null);setDetail(null);setRefreshVersion(v=>v+1);
+      setCancelFeedback("Confronto annullato e conservato nello storico. Puoi ripetere Compara.");
+    } catch (e:unknown) { setDetailError(e instanceof Error ? e.message : "Errore annullamento"); }
+    finally { setCancelBusy(false); }
+  }
+
   const filteredRows = useMemo(() => (detail?.rows ?? []).filter((row) => {
     const needle = query.trim().toLowerCase();
     if (needle && !`${row.item_code ?? ""} ${row.description ?? ""}`.toLowerCase().includes(needle)) return false;
@@ -267,12 +289,12 @@ export default function StoricoGiacenzeClient() {
   // Una comparazione salvata ha un upload_id: non confonderla con il primo inventario.
   const selectedHeaderId = String(selected?.header_id || detail?.header?.inventory_header_id || "");
   const selectedClosed = selectedHeaderId ? closedHeaderIds.includes(selectedHeaderId) : false;
-  const latestCompare = events.filter(e => e.header_id===selectedHeaderId && e.kind==="check" && Boolean(e.upload_id))
+  const latestCompare = events.filter(e => e.header_id===selectedHeaderId && e.kind==="check" && Boolean(e.upload_id) && !e.cancelled_at)
     .sort((a,b)=>new Date(b.timestamp).getTime()-new Date(a.timestamp).getTime())[0];
   const hasRecountAfterCompare = Boolean(latestCompare && events.some(e =>
     e.header_id===selectedHeaderId && e.kind==="check" && e.type==="recount" &&
     new Date(e.timestamp).getTime() > new Date(latestCompare.timestamp).getTime()));
-  const canRequestRecount = !selectedClosed && !hasRecountAfterCompare && selected?.kind === "check"
+  const canRequestRecount = !selected?.cancelled_at && !selectedClosed && !hasRecountAfterCompare && selected?.kind === "check"
     && Boolean(detail?.header?.upload_id) && selected?.id === latestCompare?.id && Boolean(selectedHeaderId);
   const selectableRows = (detail?.rows ?? []).filter((row) => typeof row.item_id === "string" && /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(row.item_id));
   const selectableIds = Array.from(new Set(selectableRows.map((row) => String(row.item_id))));
@@ -394,6 +416,7 @@ export default function StoricoGiacenzeClient() {
           </div>}
           {chosenArticle && <p className="mt-2 text-xs text-slate-600">Articolo selezionato: <b>{chosenArticle.code}</b>. La cronologia completa compare qui sotto.</p>}
         </section>
+        {cancelFeedback && <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{cancelFeedback}</div>}
         {error && <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</div>}
         <section className="rounded-2xl border bg-white p-4 md:p-5">
           <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
@@ -455,12 +478,13 @@ export default function StoricoGiacenzeClient() {
                         <button type="button" disabled={event.kind === "approval"} onClick={() => void openEvent(event)}
                           className={`min-w-0 flex-1 rounded-xl border p-3 text-left hover:bg-blue-50 ${active ? "border-blue-600 bg-blue-50" : "border-slate-200"}`}>
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="font-semibold text-slate-900">{typeLabel(event)}</span>
+                            <span className="font-semibold text-slate-900">{typeLabel(event)}{event.cancelled_at ? " — ANNULLATO" : ""}</span>
                             <span className="text-xs text-slate-500">{formatTime(event.timestamp)}</span>
                           </div>
                           <p className="mt-1 text-xs text-slate-600">Operatore: {event.operator || "—"}
                             {event.scope_type ? ` · ${event.scope_type === "partial" ? "Parziale" : "Completa"}` : ""}
                             {event.filename ? ` · File: ${event.filename}` : ""}
+                            {event.cancelled_at ? ` · Annullato da ${event.cancelled_by_username || "Admin"}: ${event.cancellation_reason || "—"}` : ""}
                              {event.kind === "approval" ? ` · ${event.items_count ?? 0} articoli applicati a inventario e PV-STOCK` : ""}
                           </p>
                           <span className="mt-2 inline-block text-xs font-medium text-blue-700">{event.kind === "approval" ? "Approvazione registrata" : active ? "Dettaglio selezionato ↓" : "Visualizza dettaglio ↓"}</span>
@@ -526,6 +550,10 @@ export default function StoricoGiacenzeClient() {
             <div><h2 className="font-semibold">Dettaglio: {typeLabel(selected)}</h2><p className="text-xs text-slate-500">{selected.label} · {formatTime(selected.timestamp)}</p></div>
             <button type="button" className="rounded-xl border px-3 py-2 text-sm" onClick={() => { setSelected(null); setDetail(null); }}>Chiudi dettaglio</button>
           </div>
+          {selected.kind === "check" && Boolean(selected.upload_id) && !selected.cancelled_at && !selectedClosed &&
+            <button type="button" disabled={cancelBusy} onClick={() => void cancelCompare()}
+              className="mb-3 rounded-xl border border-red-300 px-3 py-2 text-sm text-red-800 disabled:opacity-50">{cancelBusy ? "Annullamento..." : "Annulla questo confronto"}</button>}
+          {selected.cancelled_at && <p className="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">Confronto annullato da {selected.cancelled_by_username || "Admin"}. Motivo: {selected.cancellation_reason || "—"}</p>}
           {detailBusy && <p className="text-sm text-slate-500">Caricamento dettaglio…</p>}
           {detailError && <p role="alert" className="text-sm text-red-700">{detailError}</p>}
           {detail && <>
